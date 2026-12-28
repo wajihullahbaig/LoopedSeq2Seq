@@ -85,6 +85,43 @@ def test_dual_looped_forward_backward_shapes(residual_mode: str, use_router: boo
             assert torch.isfinite(p.grad).all(), f"Non-finite grad in {name}"
 
 
+def test_mlm_auxiliary_loss_and_repetition_free_generate() -> None:
+    cfg = _tiny_config()
+    model = LoopedSeq2SeqModel(cfg)
+    src = torch.randint(5, 60, (2, 10))
+    tgt = torch.randint(5, 60, (2, 8))
+    labels = tgt.clone()
+    mlm_labels = torch.full_like(src, -100)
+    mlm_labels[0, 2] = src[0, 2]
+    mlm_labels[1, 5] = src[1, 5]
+    src[0, 2] = 4
+    src[1, 5] = 4
+    out = model(
+        src_ids=src,
+        tgt_ids=tgt,
+        labels=labels,
+        enc_loops=2,
+        dec_loops=2,
+        mlm_labels=mlm_labels,
+        mlm_loss_weight=0.25,
+    )
+    assert out.mlm_loss is not None and torch.isfinite(out.mlm_loss)
+    assert 0.0 <= out.mlm_acc <= 1.0
+    assert out.loss is not None and torch.isfinite(out.loss)
+    out.loss.backward()
+    assert model.embedding.weight.grad is not None and torch.isfinite(model.embedding.weight.grad).all()
+
+    gen = model.generate(
+        src_ids=src,
+        max_new_tokens=12,
+        enc_loops=2,
+        dec_loops=2,
+        repetition_penalty=1.2,
+        no_repeat_ngram_size=3,
+    )
+    assert gen.shape[0] == 2 and gen.shape[1] >= 2
+
+
 def test_gradient_checkpointing_parity() -> None:
     torch.manual_seed(7)
     cfg_no = _tiny_config(grad_ckpt=False, bptt_steps=3)

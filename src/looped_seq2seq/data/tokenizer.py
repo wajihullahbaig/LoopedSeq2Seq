@@ -29,6 +29,10 @@ class TokenizerWrapper(ABC):
     @abstractmethod
     def eos_token_id(self) -> int: ...
 
+    @property
+    @abstractmethod
+    def mask_token_id(self) -> int: ...
+
     @abstractmethod
     def encode(self, text: str, max_length: int, add_eos: bool = True) -> list[int]: ...
 
@@ -101,6 +105,15 @@ class HFTokenizerWrapper(TokenizerWrapper):
     def eos_token_id(self) -> int:
         return self._eos_id
 
+    @property
+    def mask_token_id(self) -> int:
+        tok_mask = getattr(self._tok, "mask_token_id", None)
+        if tok_mask is not None:
+            return int(tok_mask)
+        if self._extra_ids:
+            return int(self._extra_ids[0])
+        return self._eos_id
+
     def encode(self, text: str, max_length: int, add_eos: bool = True) -> list[int]:
         limit = max(1, max_length - (1 if add_eos else 0))
         ids = list(self._tok.encode(text, add_special_tokens=False, truncation=True, max_length=limit))
@@ -156,6 +169,10 @@ class AlgorithmicTokenizer(TokenizerWrapper):
     def eos_token_id(self) -> int:
         return self._eos_id
 
+    @property
+    def mask_token_id(self) -> int:
+        return self._unk_id
+
     def encode(self, text: str, max_length: int, add_eos: bool = True) -> list[int]:
         limit = max(1, max_length - (1 if add_eos else 0))
         ids = [self._tok_to_id.get(ch, self._unk_id) for ch in text[:limit]]
@@ -179,7 +196,7 @@ class AlgorithmicTokenizer(TokenizerWrapper):
 class LocalBPETokenizer(TokenizerWrapper):
     """Compact multilingual ByteLevel BPE tokenizer loaded from a local JSON file."""
 
-    SPECIALS = ("<pad>", "<bos>", "<eos>", "<unk>")
+    SPECIALS = ("<pad>", "<bos>", "<eos>", "<unk>", "<mask>")
 
     def __init__(self, path: str | Path) -> None:
         from tokenizers import Tokenizer
@@ -193,6 +210,8 @@ class LocalBPETokenizer(TokenizerWrapper):
         self._bos_id = int(self._tok.token_to_id("<bos>"))
         self._eos_id = int(self._tok.token_to_id("<eos>"))
         self._unk_id = int(self._tok.token_to_id("<unk>"))
+        mask_id = self._tok.token_to_id("<mask>")
+        self._mask_id = int(mask_id) if mask_id is not None else self._unk_id
 
     @property
     def path(self) -> Path:
@@ -218,6 +237,10 @@ class LocalBPETokenizer(TokenizerWrapper):
     def unk_token_id(self) -> int:
         return self._unk_id
 
+    @property
+    def mask_token_id(self) -> int:
+        return self._mask_id
+
     def encode(self, text: str, max_length: int, add_eos: bool = True) -> list[int]:
         limit = max(1, max_length - (1 if add_eos else 0))
         ids = list(self._tok.encode(text).ids)[:limit]
@@ -236,6 +259,21 @@ class LocalBPETokenizer(TokenizerWrapper):
                 continue
             if 0 <= tid < v_size:
                 clean.append(tid)
+        # Always preserve visible <mask> placeholders even when stripping pad/bos/eos.
+        if self._mask_id != self._unk_id and self._mask_id in clean:
+            parts: list[str] = []
+            buf: list[int] = []
+            for tid in clean:
+                if tid == self._mask_id:
+                    if buf:
+                        parts.append(str(self._tok.decode(buf, skip_special_tokens=skip_special_tokens)).strip())
+                        buf = []
+                    parts.append("<mask>")
+                else:
+                    buf.append(tid)
+            if buf:
+                parts.append(str(self._tok.decode(buf, skip_special_tokens=skip_special_tokens)).strip())
+            return " ".join(p for p in parts if p).strip()
         return str(self._tok.decode(clean, skip_special_tokens=skip_special_tokens)).strip()
 
 

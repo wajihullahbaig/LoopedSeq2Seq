@@ -299,6 +299,31 @@ class TrainConfig:
 
 
 @dataclass
+class MLMConfig:
+    """YAML-controlled Masked Language Modeling (MLM) auxiliary objective & task."""
+
+    enabled: bool = False
+    mask_prob: float = 0.15
+    replace_mask_prob: float = 0.80
+    replace_random_prob: float = 0.10
+    encoder_loss_weight: float = 0.25
+    task_weight: float = 0.15
+    task_prefix: str = "fill masks: "
+
+    def validate(self) -> None:
+        if not (0.0 < self.mask_prob < 1.0):
+            raise ValueError(f"mlm.mask_prob must be in (0, 1), got {self.mask_prob}")
+        if not (0.0 <= self.replace_mask_prob <= 1.0) or not (0.0 <= self.replace_random_prob <= 1.0):
+            raise ValueError("mlm.replace_mask_prob and mlm.replace_random_prob must be in [0, 1]")
+        if self.replace_mask_prob + self.replace_random_prob > 1.0 + 1e-9:
+            raise ValueError("mlm.replace_mask_prob + mlm.replace_random_prob must be <= 1.0")
+        if self.encoder_loss_weight < 0.0:
+            raise ValueError(f"mlm.encoder_loss_weight must be >= 0.0, got {self.encoder_loss_weight}")
+        if self.task_weight <= 0.0:
+            raise ValueError(f"mlm.task_weight must be > 0.0, got {self.task_weight}")
+
+
+@dataclass
 class ExperimentConfig:
     """Top-level experiment configuration combining all sub-configs."""
 
@@ -307,6 +332,7 @@ class ExperimentConfig:
     data: DataConfig = field(default_factory=DataConfig)
     optim: OptimConfig = field(default_factory=OptimConfig)
     train: TrainConfig = field(default_factory=TrainConfig)
+    mlm: MLMConfig = field(default_factory=MLMConfig)
 
     def validate(self) -> None:
         self.model.validate()
@@ -314,6 +340,7 @@ class ExperimentConfig:
         self.data.validate()
         self.optim.validate()
         self.train.validate()
+        self.mlm.validate()
 
     def to_dict(self) -> dict[str, Any]:
         return _normalize_for_yaml(asdict(self))

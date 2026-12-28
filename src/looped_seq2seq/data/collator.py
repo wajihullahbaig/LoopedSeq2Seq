@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Optional
 
 import torch
 from torch import Tensor
@@ -18,6 +18,7 @@ class Seq2SeqBatch:
     decoder_input_ids: Tensor
     tgt_mask: Tensor
     labels: Tensor
+    mlm_labels: Optional[Tensor] = None
 
     def to(self, device: torch.device, non_blocking: bool = True) -> "Seq2SeqBatch":
         return Seq2SeqBatch(
@@ -26,6 +27,11 @@ class Seq2SeqBatch:
             decoder_input_ids=self.decoder_input_ids.to(device, non_blocking=non_blocking),
             tgt_mask=self.tgt_mask.to(device, non_blocking=non_blocking),
             labels=self.labels.to(device, non_blocking=non_blocking),
+            mlm_labels=(
+                self.mlm_labels.to(device, non_blocking=non_blocking)
+                if self.mlm_labels is not None
+                else None
+            ),
         )
 
     @property
@@ -74,12 +80,20 @@ class Seq2SeqCollator:
         dec_in = torch.full((batch_size, max_tgt), self.pad_token_id, dtype=torch.long)
         tgt_mask = torch.zeros((batch_size, max_tgt), dtype=torch.bool)
         labels = torch.full((batch_size, max_tgt), -100, dtype=torch.long)
+        has_mlm = any(f.get("mlm_labels") is not None for f in features)
+        mlm_labels = (
+            torch.full((batch_size, max_src), -100, dtype=torch.long) if has_mlm else None
+        )
 
-        for i, (s, t) in enumerate(zip(raw_src, raw_tgt)):
+        for i, (feat, s, t) in enumerate(zip(features, raw_src, raw_tgt)):
             s_len = len(s)
             if s_len > 0:
                 src_ids[i, :s_len] = torch.tensor(s, dtype=torch.long)
                 src_mask[i, :s_len] = True
+            if mlm_labels is not None and feat.get("mlm_labels") is not None:
+                m_seq = feat["mlm_labels"][:max_src]
+                if m_seq:
+                    mlm_labels[i, : len(m_seq)] = torch.tensor(m_seq, dtype=torch.long)
             t_len = len(t)
             if t_len > 0:
                 t_tensor = torch.tensor(t, dtype=torch.long)
@@ -95,4 +109,5 @@ class Seq2SeqCollator:
             decoder_input_ids=dec_in,
             tgt_mask=tgt_mask,
             labels=labels,
+            mlm_labels=mlm_labels,
         )

@@ -131,6 +131,7 @@ class Trainer:
                 tokenizer=self.tokenizer,
                 batch_size=config.train.batch_size,
                 seed=config.train.seed,
+                mlm_cfg=config.mlm,
             )
             self.train_loader = tr if train_loader is None else train_loader
             self.val_loader = va if val_loader is None else val_loader
@@ -209,6 +210,13 @@ class Trainer:
                 f"contraction_w={self.config.model.trajectory_contraction_weight}",
             ),
             ("Dataset", f"{self.config.data.dataset_type} ({self.config.data.dataset_name})"),
+            (
+                "MLM Objective",
+                f"enabled={self.config.mlm.enabled} "
+                f"(mask_p={self.config.mlm.mask_prob:.2f}, enc_w={self.config.mlm.encoder_loss_weight:.2f}, task_w={self.config.mlm.task_weight:.2f})"
+                if self.config.mlm.enabled
+                else "disabled",
+            ),
             ("Batch x Accum", f"{self.config.train.batch_size} x {self.config.train.grad_accum_steps}"),
             ("Output Dir", str(self.output_dir)),
         ]
@@ -253,6 +261,7 @@ class Trainer:
                 tokenizer=self.tokenizer,
                 batch_size=self.config.train.batch_size,
                 seed=self.config.train.seed + self.step * 997,
+                mlm_cfg=self.config.mlm,
             )
             self.train_loader = tr
             self.val_loader = va
@@ -320,6 +329,9 @@ class Trainer:
         eff_dec = self.config.model.decoder_loop.eval_loops if dec_loops is None else dec_loops
         total_loss = 0.0
         total_acc = 0.0
+        total_mlm_loss = 0.0
+        total_mlm_acc = 0.0
+        n_mlm_batches = 0
         total_exit_depth = 0.0
         total_exit_ent = 0.0
         n_batches = 0
@@ -327,6 +339,7 @@ class Trainer:
         refs_text: list[str] = []
         srcs_text: list[str] = []
         gen_needed = self.config.train.num_gen_samples if run_generation else 0
+        mlm_w = self.config.mlm.encoder_loss_weight if self.config.mlm.enabled else 0.0
 
         try:
             for batch in self.val_loader:
@@ -343,11 +356,19 @@ class Trainer:
                         enc_loops=eff_enc,
                         dec_loops=eff_dec,
                         label_smoothing=0.0,
+                        mlm_labels=b.mlm_labels if self.config.mlm.enabled else None,
+                        mlm_loss_weight=mlm_w,
                     )
                 if out.final_ce_loss is not None:
                     loss_val = float(out.final_ce_loss.item())
                     if math.isfinite(loss_val):
                         total_loss += loss_val
+                if out.mlm_loss is not None:
+                    mlm_val = float(out.mlm_loss.item())
+                    if math.isfinite(mlm_val):
+                        total_mlm_loss += mlm_val
+                        total_mlm_acc += out.mlm_acc
+                        n_mlm_batches += 1
                 total_acc += compute_token_accuracy(out.logits, b.labels)
                 total_exit_depth += out.exit_expected_depth
                 total_exit_ent += out.exit_entropy
@@ -362,6 +383,8 @@ class Trainer:
                             max_new_tokens=self.config.train.max_gen_tokens,
                             enc_loops=eff_enc,
                             dec_loops=eff_dec,
+                            repetition_penalty=1.18,
+                            no_repeat_ngram_size=3,
                         )
                     for i in range(take):
                         src_seq = b.src_ids[i][b.src_mask[i]].tolist()
@@ -385,6 +408,9 @@ class Trainer:
             "exit_expected_depth": total_exit_depth / float(n_batches),
             "exit_entropy": total_exit_ent / float(n_batches),
         }
+        if n_mlm_batches > 0:
+            metrics["mlm_loss"] = total_mlm_loss / float(n_mlm_batches)
+            metrics["mlm_acc"] = total_mlm_acc / float(n_mlm_batches)
         if preds_text and refs_text:
             metrics["exact_match"] = compute_exact_match(preds_text, refs_text)
             metrics["bleu"] = compute_corpus_bleu(preds_text, refs_text)
@@ -625,6 +651,9 @@ class Trainer:
                     step_ce_sum = 0.0
                     step_kl_sum = 0.0
                     step_contract_sum = 0.0
+                    step_mlm_loss_sum = 0.0
+                    step_mlm_acc_sum = 0.0
+                    step_mlm_count = 0
                     step_acc_sum = 0.0
                     step_tokens = 0
                     step_src_tokens = 0
@@ -648,6 +677,7 @@ class Trainer:
                             self.config.model.decoder_loop.train_loops_max,
                             self.rng,
                         )
+                        mlm_w = self.config.mlm.encoder_loss_weight if self.config.mlm.enabled else 0.0
                         with self.precision.autocast():
                             out = self.model(
                                 src_ids=batch.src_ids,
@@ -658,6 +688,8 @@ class Trainer:
                                 enc_loops=enc_loops_used,
                                 dec_loops=dec_loops_used,
                                 label_smoothing=self.config.optim.label_smoothing,
+                                mlm_labels=batch.mlm_labels if self.config.mlm.enabled else None,
+                                mlm_loss_weight=mlm_w,
                             )
                         assert out.loss is not None
                         if not self.guard.check_loss_finite(out.loss, self.optimizer):
@@ -689,6 +721,12 @@ class Trainer:
                             if out.contraction_loss is not None
                             else 0.0
                         )
+                        if out.mlm_loss is not None:
+                            mlm_l = float(out.mlm_loss.detach().item())
+                            if math.isfinite(mlm_l):
+                                step_mlm_loss_sum += mlm_l
+                                step_mlm_acc_sum += out.mlm_acc
+                                step_mlm_count += 1
                         step_acc_sum += compute_token_accuracy(out.logits, batch.labels)
                         b_src_toks = batch.num_src_tokens
                         b_tgt_toks = batch.num_tgt_tokens
@@ -810,6 +848,9 @@ class Trainer:
                             payload["infiloop/enc_beta"] = self.model.encoder.infiloop.beta_value
                         if self.model.decoder.infiloop is not None:
                             payload["infiloop/dec_beta"] = self.model.decoder.infiloop.beta_value
+                        if step_mlm_count > 0:
+                            payload["train/mlm_loss"] = step_mlm_loss_sum / float(step_mlm_count)
+                            payload["train/mlm_acc"] = step_mlm_acc_sum / float(step_mlm_count)
                         payload.update(collect_gpu_stats(self.device))
                         self.tracker.log(self.step, payload)
                         last_metrics = dict(payload)

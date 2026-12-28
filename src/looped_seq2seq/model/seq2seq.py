@@ -32,6 +32,8 @@ class Seq2SeqForwardOutput:
     contraction_loss: Optional[Tensor] = None
     cross_router_weights: Optional[list[float]] = None
     max_activation_abs: float = 0.0
+    mlm_loss: Optional[Tensor] = None
+    mlm_acc: float = 0.0
 
 
 class LoopedSeq2SeqModel(nn.Module):
@@ -111,6 +113,8 @@ class LoopedSeq2SeqModel(nn.Module):
         dec_loops: Optional[int] = None,
         early_exit: bool = False,
         label_smoothing: float = 0.0,
+        mlm_labels: Optional[Tensor] = None,
+        mlm_loss_weight: float = 0.0,
     ) -> Seq2SeqForwardOutput:
         if src_mask is None:
             src_mask = src_ids != self.config.pad_token_id
@@ -218,6 +222,26 @@ class LoopedSeq2SeqModel(nn.Module):
                 assert loss is not None
                 loss = loss + self.config.trajectory_contraction_weight * total_contraction
 
+        mlm_loss: Optional[Tensor] = None
+        mlm_acc = 0.0
+        if mlm_labels is not None and mlm_loss_weight > 0.0:
+            mask_pos = mlm_labels != -100
+            if bool(mask_pos.any().item()):
+                # Project only masked encoder positions to keep extra VRAM negligible.
+                mlm_hidden = enc_out.memory[mask_pos]
+                mlm_logits = self._project_logits_fp32(mlm_hidden)
+                mlm_targets = mlm_labels[mask_pos]
+                mlm_loss = F.cross_entropy(
+                    mlm_logits,
+                    mlm_targets,
+                    label_smoothing=label_smoothing,
+                )
+                mlm_acc = float((mlm_logits.argmax(dim=-1) == mlm_targets).float().mean().item())
+                if loss is not None:
+                    loss = loss + float(mlm_loss_weight) * mlm_loss
+                else:
+                    loss = float(mlm_loss_weight) * mlm_loss
+
         max_act = max(enc_out.max_activation_abs, dec_out.max_activation_abs)
         return Seq2SeqForwardOutput(
             loss=loss,
@@ -232,6 +256,8 @@ class LoopedSeq2SeqModel(nn.Module):
             contraction_loss=total_contraction,
             cross_router_weights=dec_out.cross_router_weights,
             max_activation_abs=max_act,
+            mlm_loss=mlm_loss,
+            mlm_acc=mlm_acc,
         )
 
     @torch.inference_mode()
@@ -245,6 +271,8 @@ class LoopedSeq2SeqModel(nn.Module):
         temperature: float = 0.0,
         top_p: float = 1.0,
         early_exit: bool = False,
+        repetition_penalty: float = 1.0,
+        no_repeat_ngram_size: int = 0,
     ) -> Tensor:
         """Autoregressively decode sequences with arbitrary test-time encoder/decoder loops."""
         was_training = self.training
@@ -294,6 +322,33 @@ class LoopedSeq2SeqModel(nn.Module):
                 )
                 last_hidden = dec_out.hidden_states[:, -1:, :]
                 logits = self._project_logits_fp32(last_hidden).squeeze(1)
+                if repetition_penalty > 1.0 and generated.size(1) > 1:
+                    for b_idx in range(batch_size):
+                        if bool(finished[b_idx].item()):
+                            continue
+                        seen = torch.unique(generated[b_idx, 1:])
+                        scores = logits[b_idx, seen]
+                        logits[b_idx, seen] = torch.where(
+                            scores < 0.0,
+                            scores * float(repetition_penalty),
+                            scores / float(repetition_penalty),
+                        )
+                if no_repeat_ngram_size >= 2 and generated.size(1) >= no_repeat_ngram_size:
+                    n = int(no_repeat_ngram_size)
+                    for b_idx in range(batch_size):
+                        if bool(finished[b_idx].item()):
+                            continue
+                        seq_toks = generated[b_idx, 1:].tolist()
+                        if len(seq_toks) < n:
+                            continue
+                        prefix = tuple(seq_toks[-(n - 1) :])
+                        banned: set[int] = set()
+                        for pos in range(len(seq_toks) - n + 1):
+                            if tuple(seq_toks[pos : pos + n - 1]) == prefix:
+                                banned.add(seq_toks[pos + n - 1])
+                        banned.discard(self.config.eos_token_id)
+                        if banned:
+                            logits[b_idx, list(banned)] = float("-inf")
                 if temperature <= 0.0:
                     next_token = logits.argmax(dim=-1)
                 else:

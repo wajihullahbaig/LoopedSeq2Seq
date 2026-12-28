@@ -9,7 +9,14 @@ from datasets import Dataset
 from PIL import Image
 
 from looped_seq2seq.config import DataConfig, ExperimentConfig
-from looped_seq2seq.data.datasets import HFSeq2SeqMapDataset, MultiTaskSeq2SeqDataset
+from looped_seq2seq.data.collator import Seq2SeqCollator
+from looped_seq2seq.data.datasets import (
+    HFSeq2SeqMapDataset,
+    MultiTaskSeq2SeqDataset,
+    MultilingualMLMDataset,
+    _extract_seq2seq_pair,
+    _extract_text_completion_pair,
+)
 from looped_seq2seq.data.tokenizer import (
     AlgorithmicTokenizer,
     LocalBPETokenizer,
@@ -154,8 +161,12 @@ def test_plot_sample_showcase(tmp_path: Path) -> None:
     _write_metrics(
         tmp_path / "samples_eval.jsonl",
         [
-            {"step": 100, "src": "Guten Morgen!", "ref": "Good morning!", "pred": "Good morning", "enc_loops": 6, "dec_loops": 6, "exact_match": 0},
-            {"step": 100, "src": "Danke sehr.", "ref": "Thank you very much.", "pred": "Thank you.", "enc_loops": 6, "dec_loops": 6, "exact_match": 0},
+            {"step": 100, "src": "translate English to Urdu: The weather is very pleasant today.", "ref": "آج موسم بہت خوشگوار ہے۔", "pred": "آج موسم بہت اچھا ہے", "enc_loops": 6, "dec_loops": 6, "exact_match": 0},
+            {"step": 100, "src": "translate English to Arabic: The weather is very nice today.", "ref": "الطقس جميل جداً اليوم.", "pred": "الطقس رائع اليوم", "enc_loops": 6, "dec_loops": 6, "exact_match": 0},
+            {"step": 100, "src": "translate German to English: Danke sehr.", "ref": "Thank you very much.", "pred": "Thank you.", "enc_loops": 6, "dec_loops": 6, "exact_match": 0},
+            {"step": 100, "src": "complete text: Homarus gammarus is a species of clawed lobster", "ref": "from the eastern Atlantic Ocean.", "pred": "found in Europe.", "enc_loops": 6, "dec_loops": 6, "exact_match": 0},
+            {"step": 100, "src": "summarize dialogue: A: Hi! B: Wanna meet at 6?", "ref": "A and B will meet at 6.", "pred": "B asks A to meet.", "enc_loops": 6, "dec_loops": 6, "exact_match": 0},
+            {"step": 100, "src": "fill masks: The <mask> is very pleasant today.", "ref": "The weather is very pleasant today.", "pred": "The weather is nice today.", "enc_loops": 6, "dec_loops": 6, "exact_match": 0},
         ],
     )
     _write_metrics(
@@ -175,11 +186,13 @@ def test_multi_task_seq2seq_dataset_and_yaml() -> None:
     cfg_path = Path(__file__).resolve().parents[1] / "configs" / "multitask_16gb.yaml"
     exp = ExperimentConfig.from_yaml(cfg_path)
     assert exp.data.dataset_type == "multi_seq2seq"
-    assert len(exp.data.sources) == 4
+    assert len(exp.data.sources) == 5
     source_names = {s.name for s in exp.data.sources}
     assert "gsm8k" not in source_names
     assert "opus_en_ur" in source_names
+    assert "opus_en_ar" in source_names
     assert "wikitext_completion" in source_names
+    assert exp.mlm.enabled is True
 
     tok = AlgorithmicTokenizer(64)
     ds_a = HFSeq2SeqMapDataset(
@@ -210,6 +223,8 @@ def test_local_bpe_tokenizer_urdu_multilingual_roundtrip(tmp_path: Path) -> None
     corpus = [
         "translate English to Urdu: The weather is very pleasant today.",
         "آج موسم بہت خوشگوار ہے۔",
+        "translate English to Arabic: The weather is very nice today in the city.",
+        "الطقس جميل جداً اليوم في المدينة.",
         "translate German to English: Guten Morgen, wie geht es dir heute?",
         "complete text: The quick brown fox jumps over the lazy dog in the park.",
     ] * 8
@@ -220,12 +235,86 @@ def test_local_bpe_tokenizer_urdu_multilingual_roundtrip(tmp_path: Path) -> None
         min_frequency=1,
     )
     tok = LocalBPETokenizer(tok_path)
-    assert (tok.pad_token_id, tok.bos_token_id, tok.eos_token_id, tok.unk_token_id) == (0, 1, 2, 3)
+    assert (tok.pad_token_id, tok.bos_token_id, tok.eos_token_id, tok.unk_token_id, tok.mask_token_id) == (0, 1, 2, 3, 4)
     for sample in (
         "The weather is very pleasant today.",
         "آج موسم بہت خوشگوار ہے۔",
+        "الطقس جميل جداً اليوم في المدينة.",
         "Guten Morgen, wie geht es dir heute?",
     ):
         ids = tok.encode(sample, max_length=128, add_eos=False)
         assert all(tid != tok.unk_token_id for tid in ids)
         assert tok.decode(ids, skip_special_tokens=True) == sample
+    # <mask> must remain visible after decode(skip_special_tokens=True).
+    masked_decoded = tok.decode([tok.encode("The", 8, False)[0], tok.mask_token_id, tok.eos_token_id], skip_special_tokens=True)
+    assert "<mask>" in masked_decoded
+
+
+def test_parallel_pair_quality_filters_and_completion_window() -> None:
+    de_en_cfg = DataConfig(src_field="de", tgt_field="en", nested_translation_key="translation")
+    assert _extract_seq2seq_pair({"translation": {"de": "Telefon: +49-351-2153888", "en": "Fax: +34-922-383744"}}, de_en_cfg) is None
+    assert _extract_seq2seq_pair({"translation": {"de": "Posted: 08 Jun 2008, 15:37", "en": "Posted: 27 Oct 2006, 23:35"}}, de_en_cfg) is None
+    assert _extract_seq2seq_pair({"translation": {"de": "Dann könnte ich seine ganzen Wörter filtern.", "en": "Then I could filter out all his words."}}, de_en_cfg) is not None
+
+    en_ur_cfg = DataConfig(src_field="en", tgt_field="ur", nested_translation_key="translation")
+    assert _extract_seq2seq_pair({"translation": {"en": "paper size", "ur": "paper size"}}, en_ur_cfg) is None
+    assert _extract_seq2seq_pair({"translation": {"en": "open file", "ur": "open file now"}}, en_ur_cfg) is None
+    assert _extract_seq2seq_pair({"translation": {"en": "Good morning", "ur": "صبح بخیر"}}, en_ur_cfg) is not None
+
+    en_ar_cfg = DataConfig(src_field="en", tgt_field="ar", nested_translation_key="translation")
+    assert _extract_seq2seq_pair({"translation": {"en": "Hello world", "ar": "Hello friend"}}, en_ar_cfg) is None
+    assert _extract_seq2seq_pair({"translation": {"en": "Good morning", "ar": "صباح الخير"}}, en_ar_cfg) is not None
+
+    long_para = " ".join(f"word{i}" for i in range(80))
+    tc_cfg = DataConfig(src_field="text", tgt_field="text", nested_translation_key=None, task_mode="text_completion")
+    pair = _extract_text_completion_pair({"text": long_para}, tc_cfg, index=5)
+    assert pair is not None
+    src_w, tgt_w = pair[0].split(), pair[1].split()
+    assert len(src_w) + len(tgt_w) == 44
+    assert src_w + tgt_w == long_para.split()[:44]
+
+    # WikiText punctuation cleanup
+    wiki_pair = _extract_text_completion_pair(
+        {"text": "The well @-@ known city , located in Europe . It has many old parks ( opened in 1900 ) and museums ."},
+        tc_cfg,
+        index=3,
+    )
+    assert wiki_pair is not None
+    joined = wiki_pair[0] + " " + wiki_pair[1]
+    assert "@-@" not in joined and "well-known" in joined
+
+
+def test_multilingual_mlm_dataset_and_collator(tmp_path: Path) -> None:
+    from looped_seq2seq.config import MLMConfig
+
+    corpus = [
+        "the weather is very pleasant today in the sunny park",
+        "good morning everyone how are you doing today",
+    ] * 8
+    tok_path = train_bpe_tokenizer_from_texts(corpus, tmp_path / "mlm_bpe.json", vocab_size=512, min_frequency=1)
+    tok = LocalBPETokenizer(tok_path)
+    src_ds = HFSeq2SeqMapDataset(
+        Dataset.from_dict({"de": ["good morning everyone today"], "en": ["the weather is very pleasant today"]}),
+        data_cfg=DataConfig(src_field="de", tgt_field="en", nested_translation_key=None, max_src_len=48, max_tgt_len=48),
+        tokenizer=tok,
+        task_prefix="translate: ",
+        task_name="de_en",
+    )
+    mlm_ds = MultilingualMLMDataset(
+        source_datasets=[src_ds],
+        mlm_cfg=MLMConfig(enabled=True, mask_prob=0.35),
+        tokenizer=tok,
+        max_src_len=48,
+        max_tgt_len=48,
+        deterministic=True,
+    )
+    item0 = mlm_ds[0]
+    item1 = mlm_ds[1]
+    assert item0["task"] == "mlm"
+    assert len(item0["src_ids"]) == len(item0["mlm_labels"])
+    assert any(lbl != -100 for lbl in item0["mlm_labels"])
+    collator = Seq2SeqCollator(tok.pad_token_id, tok.bos_token_id, tok.eos_token_id, pad_to_multiple_of=8)
+    batch = collator([item0, item1])
+    assert batch.mlm_labels is not None
+    assert batch.mlm_labels.shape == batch.src_ids.shape
+    assert bool((batch.mlm_labels != -100).any().item())

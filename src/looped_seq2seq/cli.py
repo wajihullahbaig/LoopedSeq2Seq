@@ -80,6 +80,8 @@ def _cmd_generate(args: argparse.Namespace) -> None:
             temperature=args.temperature,
             top_p=args.top_p,
             early_exit=args.early_exit,
+            repetition_penalty=args.repetition_penalty,
+            no_repeat_ngram_size=args.no_repeat_ngram_size,
         )
         if args.output_file is not None:
             out_path = Path(args.output_file)
@@ -278,6 +280,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--temperature", type=float, default=0.0)
     p_gen.add_argument("--top-p", type=float, default=1.0)
     p_gen.add_argument("--early-exit", action="store_true")
+    p_gen.add_argument("--repetition-penalty", type=float, default=1.18)
+    p_gen.add_argument("--no-repeat-ngram-size", type=int, default=3)
     p_gen.set_defaults(func=_cmd_generate)
 
     p_prof = sub.add_parser("profile-vram", help="Profile peak VRAM and throughput on CUDA")

@@ -5,13 +5,14 @@ from __future__ import annotations
 import logging
 import os
 import random
+import re
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
 import torch
 from torch.utils.data import DataLoader, Dataset, IterableDataset
 
-from looped_seq2seq.config import DataConfig, DataSourceSpec, ModelConfig
+from looped_seq2seq.config import DataConfig, DataSourceSpec, MLMConfig, ModelConfig
 from looped_seq2seq.data.collator import Seq2SeqCollator
 from looped_seq2seq.data.tokenizer import (
     HFTokenizerWrapper,
@@ -221,6 +222,7 @@ def ensure_local_bpe_tokenizer(
     probes = [
         ("en", "Translate this sentence cleanly into natural prose."),
         ("ur", "آج موسم بہت خوشگوار ہے۔"),
+        ("ar", "الطقس جميل جداً اليوم في المدينة."),
         ("de", "Guten Morgen, wie geht es dir heute?"),
     ]
     for lang, sample in probes:
@@ -234,6 +236,7 @@ def ensure_local_bpe_tokenizer(
             unks,
             decoded == sample,
         )
+    log.info("Tokenizer special <mask> id=%d (expected 4)", tok.mask_token_id)
     return trained_path
 
 
@@ -277,11 +280,50 @@ def _extract_seq2seq_pair(row: dict[str, Any], data_cfg: DataConfig) -> Optional
     tgt_text = src_obj.get(data_cfg.tgt_field)
     if not isinstance(src_text, str) or not isinstance(tgt_text, str):
         return None
-    src_text = src_text.strip()
-    tgt_text = tgt_text.strip()
+    src_text = src_text.replace("\r\n", "\n").strip()
+    tgt_text = tgt_text.replace("\r\n", "\n").strip()
     if not src_text or not tgt_text:
         return None
+    # Filter identical untranslated copies (e.g. "paper size" -> "paper size").
+    if len(src_text) >= 4 and src_text.lower() == tgt_text.lower():
+        return None
+    # Filter misaligned contact/date/ID pairs (e.g. mismatched phone numbers or timestamps).
+    s_nums = re.findall(r"\d+", src_text)
+    t_nums = re.findall(r"\d+", tgt_text)
+    if (
+        sum(len(x) for x in s_nums) >= 4
+        and sum(len(x) for x in t_nums) >= 4
+        and set(s_nums).isdisjoint(set(t_nums))
+    ):
+        return None
+    # Filter extreme length-ratio mismatches on parallel translation corpora only
+    # (summarization tasks legitimately have long inputs and much shorter summaries).
+    if data_cfg.nested_translation_key is not None:
+        min_len = min(len(src_text), len(tgt_text))
+        if min_len >= 12 and (max(len(src_text), len(tgt_text)) / min_len) > 3.5:
+            return None
+    # Ensure Urdu/Arabic fields actually contain Arabic/Urdu script characters.
+    if data_cfg.tgt_field in ("ur", "ar"):
+        if sum(1 for c in tgt_text if "\u0600" <= c <= "\u06ff") < 2:
+            return None
+    if data_cfg.src_field in ("ur", "ar"):
+        if sum(1 for c in src_text if "\u0600" <= c <= "\u06ff") < 2:
+            return None
     return src_text, tgt_text
+
+
+def _clean_wikitext_punctuation(text: str) -> str:
+    return (
+        text.replace(" @-@ ", "-")
+        .replace(" @,@ ", ",")
+        .replace(" @.@ ", ".")
+        .replace(" , ", ", ")
+        .replace(" . ", ". ")
+        .replace(" : ", ": ")
+        .replace(" ; ", "; ")
+        .replace(" ( ", " (")
+        .replace(" ) ", ") ")
+    )
 
 
 def _extract_text_completion_pair(
@@ -292,7 +334,7 @@ def _extract_text_completion_pair(
     text = row.get(data_cfg.src_field)
     if not isinstance(text, str):
         return None
-    cleaned = text.strip()
+    cleaned = _clean_wikitext_punctuation(text.strip())
     if not cleaned:
         return None
     if cleaned.startswith("=") and cleaned.endswith("="):
@@ -300,9 +342,110 @@ def _extract_text_completion_pair(
     words = cleaned.split()
     if len(words) < 12:
         return None
-    ratio = random.Random(int(index) * 7919 + 31).uniform(0.38, 0.55)
-    cut = max(4, min(len(words) - 4, int(round(len(words) * ratio))))
-    return " ".join(words[:cut]), " ".join(words[cut:])
+    # Bound window to 44 words so src + tgt strictly fit inside max_src_len/max_tgt_len
+    # without silent middle-word truncation.
+    window = words[:44]
+    ratio = random.Random(int(index) * 7919 + 31).uniform(0.40, 0.52)
+    cut = max(6, min(len(window) - 6, int(round(len(window) * ratio))))
+    return " ".join(window[:cut]), " ".join(window[cut:])
+
+
+class MultilingualMLMDataset(Dataset):
+    """YAML-driven BERT 80/10/10 Masked Language Modeling + seq2seq denoising wrapper.
+
+    Reuses already-loaded ``HFSeq2SeqMapDataset`` sources (zero extra downloads) and
+    produces both encoder-aligned ``mlm_labels`` and clean reconstruction targets.
+    """
+
+    def __init__(
+        self,
+        source_datasets: list[HFSeq2SeqMapDataset],
+        mlm_cfg: MLMConfig,
+        tokenizer: TokenizerWrapper,
+        max_src_len: int,
+        max_tgt_len: int,
+        deterministic: bool = False,
+        seed: int = 42,
+    ) -> None:
+        super().__init__()
+        if not source_datasets:
+            raise ValueError("MultilingualMLMDataset requires at least one source dataset")
+        self.source_datasets = source_datasets
+        self.mlm_cfg = mlm_cfg
+        self.tokenizer = tokenizer
+        self.max_src_len = int(max_src_len)
+        self.max_tgt_len = int(max_tgt_len)
+        self.deterministic = bool(deterministic)
+        self.seed = int(seed)
+        self.prefix_ids = tokenizer.encode(mlm_cfg.task_prefix, max_length=16, add_eos=False)
+        self.mask_id = int(tokenizer.mask_token_id)
+
+    def __len__(self) -> int:
+        return sum(len(ds) for ds in self.source_datasets)
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        rng = random.Random(self.seed * 1_000_033 + int(index) * 269 + 7)
+        if self.deterministic:
+            src_idx = int(index) % len(self.source_datasets)
+            item_idx = (int(index) // len(self.source_datasets)) % len(self.source_datasets[src_idx])
+        else:
+            src_idx = rng.randrange(len(self.source_datasets))
+            item_idx = rng.randrange(len(self.source_datasets[src_idx]))
+
+        ds = self.source_datasets[src_idx]
+        raw_item = ds[item_idx]
+        # Alternate between source & target so MLM covers EN, UR, AR, and DE equally.
+        if (int(index) % 2 == 1) and str(raw_item.get("tgt_text", "")).strip():
+            clean_text = str(raw_item["tgt_text"]).strip()
+        else:
+            raw_src = str(raw_item.get("src_text", "")).strip()
+            if ds.task_prefix and raw_src.startswith(ds.task_prefix):
+                clean_text = raw_src[len(ds.task_prefix) :].strip()
+            else:
+                clean_text = raw_src
+        if not clean_text:
+            clean_text = str(raw_item.get("tgt_text", "")).strip() or "hello"
+
+        content_limit = max(2, self.max_src_len - len(self.prefix_ids) - 1)
+        content_ids = self.tokenizer.encode(clean_text, max_length=content_limit, add_eos=False)
+        masked_ids = list(content_ids)
+        content_mlm_labels = [-100] * len(content_ids)
+
+        min_rand_id = min(5, max(0, self.tokenizer.vocab_size - 1))
+        max_rand_id = max(min_rand_id, self.tokenizer.vocab_size - 1)
+        candidate_positions = [i for i, tid in enumerate(content_ids) if tid >= min_rand_id]
+        if not candidate_positions:
+            candidate_positions = list(range(len(content_ids)))
+
+        masked_any = False
+        for pos in candidate_positions:
+            if rng.random() < self.mlm_cfg.mask_prob:
+                masked_any = True
+                content_mlm_labels[pos] = content_ids[pos]
+                u = rng.random()
+                if u < self.mlm_cfg.replace_mask_prob:
+                    masked_ids[pos] = self.mask_id
+                elif u < self.mlm_cfg.replace_mask_prob + self.mlm_cfg.replace_random_prob:
+                    masked_ids[pos] = rng.randint(min_rand_id, max_rand_id)
+                # else: keep original token unchanged (still supervised in mlm_labels)
+
+        if not masked_any and candidate_positions:
+            pos = candidate_positions[rng.randrange(len(candidate_positions))]
+            content_mlm_labels[pos] = content_ids[pos]
+            masked_ids[pos] = self.mask_id
+
+        src_ids = self.prefix_ids + masked_ids + [self.tokenizer.eos_token_id]
+        mlm_labels = ([-100] * len(self.prefix_ids)) + content_mlm_labels + [-100]
+        tgt_limit = max(1, self.max_tgt_len - 1)
+        tgt_ids = content_ids[:tgt_limit] + [self.tokenizer.eos_token_id]
+        return {
+            "src_ids": src_ids,
+            "tgt_ids": tgt_ids,
+            "mlm_labels": mlm_labels,
+            "src_text": self.tokenizer.decode(src_ids, skip_special_tokens=True),
+            "tgt_text": clean_text,
+            "task": "mlm",
+        }
 
 
 class HFSeq2SeqMapDataset(Dataset):
@@ -586,6 +729,7 @@ def build_dataloaders(
     tokenizer: TokenizerWrapper,
     batch_size: int,
     seed: int = 42,
+    mlm_cfg: Optional[MLMConfig] = None,
 ) -> tuple[DataLoader, DataLoader]:
     """Build train and validation ``DataLoader``s according to ``DataConfig``."""
     collator = Seq2SeqCollator(
@@ -675,6 +819,28 @@ def build_dataloaders(
             train_sources.append((spec.name, tr_ds, spec.weight))
             val_sources.append((spec.name, va_ds, spec.weight))
 
+        if mlm_cfg is not None and mlm_cfg.enabled:
+            tr_mlm = MultilingualMLMDataset(
+                source_datasets=[ds for _, ds, _ in train_sources],
+                mlm_cfg=mlm_cfg,
+                tokenizer=tokenizer,
+                max_src_len=data_cfg.max_src_len,
+                max_tgt_len=data_cfg.max_tgt_len,
+                deterministic=False,
+                seed=seed + 5_000,
+            )
+            va_mlm = MultilingualMLMDataset(
+                source_datasets=[ds for _, ds, _ in val_sources],
+                mlm_cfg=mlm_cfg,
+                tokenizer=tokenizer,
+                max_src_len=data_cfg.max_src_len,
+                max_tgt_len=data_cfg.max_tgt_len,
+                deterministic=True,
+                seed=seed + 15_000,
+            )
+            train_sources.append(("mlm", tr_mlm, mlm_cfg.task_weight))
+            val_sources.append(("mlm", va_mlm, mlm_cfg.task_weight))
+
         train_mix = MultiTaskSeq2SeqDataset(
             train_sources,
             length=data_cfg.virtual_epoch_size,
@@ -732,11 +898,44 @@ def build_dataloaders(
             )
         train_map = HFSeq2SeqMapDataset(tr_split, data_cfg=data_cfg, tokenizer=tokenizer)
         val_map = HFSeq2SeqMapDataset(va_split, data_cfg=data_cfg, tokenizer=tokenizer)
+        train_final: Dataset = train_map
+        val_final: Dataset = val_map
+        if mlm_cfg is not None and mlm_cfg.enabled:
+            tr_mlm = MultilingualMLMDataset(
+                source_datasets=[train_map],
+                mlm_cfg=mlm_cfg,
+                tokenizer=tokenizer,
+                max_src_len=data_cfg.max_src_len,
+                max_tgt_len=data_cfg.max_tgt_len,
+                deterministic=False,
+                seed=seed + 5_000,
+            )
+            va_mlm = MultilingualMLMDataset(
+                source_datasets=[val_map],
+                mlm_cfg=mlm_cfg,
+                tokenizer=tokenizer,
+                max_src_len=data_cfg.max_src_len,
+                max_tgt_len=data_cfg.max_tgt_len,
+                deterministic=True,
+                seed=seed + 15_000,
+            )
+            train_final = MultiTaskSeq2SeqDataset(
+                [(data_cfg.dataset_name, train_map, 1.0), ("mlm", tr_mlm, mlm_cfg.task_weight)],
+                length=len(train_map),
+                balanced_round_robin=False,
+                seed=seed,
+            )
+            val_final = MultiTaskSeq2SeqDataset(
+                [(data_cfg.dataset_name, val_map, 1.0), ("mlm", va_mlm, mlm_cfg.task_weight)],
+                length=len(val_map),
+                balanced_round_robin=True,
+                seed=seed + 10_000,
+            )
         gen = torch.Generator().manual_seed(seed)
         train_loader = DataLoader(
-            train_map,
+            train_final,
             batch_size=batch_size,
-            shuffle=True,
+            shuffle=(not (mlm_cfg is not None and mlm_cfg.enabled)),
             generator=gen,
             collate_fn=collator,
             num_workers=data_cfg.num_workers,
@@ -744,7 +943,7 @@ def build_dataloaders(
             drop_last=True,
         )
         val_loader = DataLoader(
-            val_map,
+            val_final,
             batch_size=batch_size,
             shuffle=False,
             collate_fn=collator,

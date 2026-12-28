@@ -251,9 +251,21 @@ def _plot_quality_and_generation(
     if len(vax) > 0:
         ax1.plot(vax, vay, color=GREEN, linewidth=2.3, marker="o", markersize=5.5, label="Val Tok Acc (↑)")
         has1 = True
+    has1 |= _plot_with_ema(
+        ax1,
+        *_extract_series(records, "train/mlm_acc", scale=100.0),
+        "Train MLM Acc (↑)",
+        CYAN,
+        linewidth=1.7,
+        show_raw=False,
+    )
+    mvx, mvy = _extract_series(records, "val/mlm_acc", scale=100.0)
+    if len(mvx) > 0:
+        ax1.plot(mvx, mvy, color=VIOLET, linewidth=2.1, linestyle="--", marker="D", markersize=4.8, label="Val MLM Acc (↑)")
+        has1 = True
     if has1:
         ax1.set_ylim(0, 102)
-        ax1.legend(frameon=True, facecolor=AX_BG, edgecolor=GRID, fontsize=8.5, loc="best")
+        ax1.legend(frameon=True, facecolor=AX_BG, edgecolor=GRID, fontsize=8.2, loc="best")
     else:
         _placeholder(ax1)
 
@@ -701,18 +713,71 @@ def _load_tail_jsonl(path: Path, limit: int) -> list[dict[str, Any]]:
     return rows[-limit:]
 
 
-def _truncate_wrap(text: str, max_chars: int = 180, width: int = 108, max_lines: int = 2) -> str:
+def _contains_rtl(text: str) -> bool:
+    return any(
+        (0x0600 <= ord(ch) <= 0x06FF)
+        or (0x0750 <= ord(ch) <= 0x077F)
+        or (0xFB50 <= ord(ch) <= 0xFEFC)
+        for ch in text
+    )
+
+
+def _shape_text_for_matplotlib(text: str) -> tuple[str, Optional[str]]:
+    """Reshape & bidi-reorder Arabic/Urdu lines so Matplotlib renders joined RTL glyphs."""
+    if not _contains_rtl(text):
+        return text, None
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+    except ImportError:
+        return text, "Tahoma"
+    shaped_lines = [get_display(arabic_reshaper.reshape(line)) for line in text.split("\n")]
+    return "\n".join(shaped_lines), "Tahoma"
+
+
+def _truncate_wrap(
+    text: str,
+    max_chars: int = 180,
+    width: int = 108,
+    max_lines: int = 2,
+    keep_tail: bool = False,
+) -> str:
     clean = " ".join(str(text).split())
     if not clean:
         return "(empty)"
     if len(clean) > max_chars:
-        clean = clean[: max_chars - 3].rstrip() + "..."
+        if keep_tail:
+            clean = "..." + clean[-(max_chars - 3) :].lstrip()
+        else:
+            clean = clean[: max_chars - 3].rstrip() + "..."
     wrapped = textwrap.wrap(clean, width=width)
     if len(wrapped) > max_lines:
-        wrapped = wrapped[:max_lines]
-        if not wrapped[-1].endswith("..."):
+        wrapped = wrapped[-max_lines:] if keep_tail else wrapped[:max_lines]
+        if keep_tail and not wrapped[0].startswith("..."):
+            wrapped[0] = "..." + wrapped[0][3:].lstrip()
+        elif not keep_tail and not wrapped[-1].endswith("..."):
             wrapped[-1] = wrapped[-1][: max(1, width - 3)].rstrip() + "..."
     return "\n".join(wrapped)
+
+
+_TASK_BADGES: tuple[tuple[str, str, str], ...] = (
+    ("translate English to Urdu:", "EN→UR", "#059669"),
+    ("translate English to Arabic:", "EN→AR", "#0D9488"),
+    ("translate German to English:", "DE→EN", "#2563EB"),
+    ("complete text:", "COMPLETE", "#7C3AED"),
+    ("summarize dialogue:", "SUMMARIZE", "#D97706"),
+    ("fill masks:", "MLM", "#DC2626"),
+)
+
+
+def _split_task_badge(raw_src: str) -> tuple[str, str, str]:
+    stripped = str(raw_src).strip()
+    lower = stripped.lower()
+    for prefix, label, color in _TASK_BADGES:
+        if lower.startswith(prefix.lower()):
+            body = stripped[len(prefix) :].strip()
+            return label, color, body
+    return "SEQ2SEQ", SLATE, stripped
 
 
 def _draw_sample_card(
@@ -726,11 +791,13 @@ def _draw_sample_card(
     accent: str,
     fill: str,
 ) -> None:
+    task_label, task_color, src_body = _split_task_badge(str(item.get("src", "")))
+    card_accent = task_color if task_label != "SEQ2SEQ" else accent
     card = FancyBboxPatch(
         (x, y_top - h),
         w,
         h,
-        boxstyle="round,pad=0.008,rounding_size=0.012",
+        boxstyle="round,pad=0.006,rounding_size=0.010",
         facecolor=fill,
         edgecolor="#CBD5E1",
         linewidth=1.0,
@@ -738,13 +805,35 @@ def _draw_sample_card(
     ax.add_patch(card)
     stripe = FancyBboxPatch(
         (x, y_top - h),
-        0.008,
+        0.007,
         h,
         boxstyle="square,pad=0.0",
-        facecolor=accent,
+        facecolor=card_accent,
         edgecolor="none",
     )
     ax.add_patch(stripe)
+
+    # Colored task badge on top-left
+    badge_w = 0.072 if len(task_label) <= 6 else 0.094
+    badge = FancyBboxPatch(
+        (x + 0.018, y_top - 0.021),
+        badge_w,
+        0.017,
+        boxstyle="round,pad=0.002,rounding_size=0.005",
+        facecolor=card_accent,
+        edgecolor="none",
+    )
+    ax.add_patch(badge)
+    ax.text(
+        x + 0.018 + badge_w / 2.0,
+        y_top - 0.0125,
+        task_label,
+        ha="center",
+        va="center",
+        fontsize=6.9,
+        fontweight="bold",
+        color="#FFFFFF",
+    )
 
     meta_parts: list[str] = []
     if "step" in item:
@@ -758,41 +847,48 @@ def _draw_sample_card(
     meta_txt = "  |  ".join(meta_parts)
 
     ax.text(
-        x + w - 0.016,
-        y_top - 0.018,
+        x + w - 0.015,
+        y_top - 0.0125,
         meta_txt,
         ha="right",
-        va="top",
-        fontsize=7.7,
+        va="center",
+        fontsize=7.3,
         fontweight="bold",
-        color=accent,
+        color=card_accent,
     )
 
-    cur_y = y_top - 0.015
-    line_step = 0.022
-    src_wrapped = _truncate_wrap(item.get("src", ""), max_chars=148, width=96, max_lines=2)
-    ax.text(x + 0.020, cur_y, "INPUT:", ha="left", va="top", fontsize=8.0, fontweight="bold", color=DARK)
-    ax.text(x + 0.095, cur_y, src_wrapped, ha="left", va="top", fontsize=8.0, color=SLATE)
-    cur_y -= line_step * (1.20 if "\n" not in src_wrapped else 2.05)
+    cur_y = y_top - 0.027
+    line_step = 0.0185
+    src_keep_tail = task_label == "COMPLETE"
+    src_wrapped = _truncate_wrap(src_body, max_chars=170, width=102, max_lines=1, keep_tail=src_keep_tail)
+    src_disp, src_font = _shape_text_for_matplotlib(src_wrapped)
+    src_kw: dict[str, Any] = {"fontname": src_font} if src_font else {}
+    ax.text(x + 0.018, cur_y, "INPUT:", ha="left", va="top", fontsize=7.6, fontweight="bold", color=DARK)
+    ax.text(x + 0.088, cur_y, src_disp, ha="left", va="top", fontsize=7.7, color=SLATE, **src_kw)
+    cur_y -= line_step
 
     if show_ref and item.get("ref") is not None:
-        ref_wrapped = _truncate_wrap(item.get("ref", ""), max_chars=120, width=96, max_lines=1)
-        ax.text(x + 0.020, cur_y, "TARGET:", ha="left", va="top", fontsize=8.0, fontweight="bold", color=GREEN)
-        ax.text(x + 0.095, cur_y, ref_wrapped, ha="left", va="top", fontsize=8.0, color=DARK)
-        cur_y -= line_step * 1.15
+        ref_wrapped = _truncate_wrap(item.get("ref", ""), max_chars=125, width=102, max_lines=1)
+        ref_disp, ref_font = _shape_text_for_matplotlib(ref_wrapped)
+        ref_kw: dict[str, Any] = {"fontname": ref_font} if ref_font else {}
+        ax.text(x + 0.018, cur_y, "TARGET:", ha="left", va="top", fontsize=7.6, fontweight="bold", color=GREEN)
+        ax.text(x + 0.088, cur_y, ref_disp, ha="left", va="top", fontsize=7.7, color=DARK, **ref_kw)
+        cur_y -= line_step
 
     pred_raw = item.get("pred", "")
-    pred_wrapped = _truncate_wrap(pred_raw, max_chars=120, width=96, max_lines=1)
+    pred_wrapped = _truncate_wrap(pred_raw, max_chars=125, width=102, max_lines=1)
+    pred_disp, pred_font = _shape_text_for_matplotlib(pred_wrapped)
+    pred_kw: dict[str, Any] = {"fontname": pred_font} if pred_font else {}
     pred_color = BLUE if pred_raw.strip() else "#94A3B8"
-    ax.text(x + 0.020, cur_y, "OUTPUT:", ha="left", va="top", fontsize=8.0, fontweight="bold", color=accent)
-    ax.text(x + 0.095, cur_y, pred_wrapped, ha="left", va="top", fontsize=8.0, color=pred_color, fontweight="medium")
+    ax.text(x + 0.018, cur_y, "OUTPUT:", ha="left", va="top", fontsize=7.6, fontweight="bold", color=card_accent)
+    ax.text(x + 0.088, cur_y, pred_disp, ha="left", va="top", fontsize=7.7, color=pred_color, fontweight="medium", **pred_kw)
 
 
 def plot_sample_showcase(
     run_dir: str | Path,
     plots_dir: str | Path,
     title_prefix: str = "LoopedSeq2Seq",
-    max_eval_samples: int = 4,
+    max_eval_samples: int = 6,
     max_inf_samples: int = 4,
 ) -> Path:
     """Render a JPEG showcase page of inferred INPUT / TARGET / OUTPUT text cards."""
@@ -813,18 +909,18 @@ def plot_sample_showcase(
         bottom_fill = "#ECFEFF"
         show_bottom_ref = True
 
-    fig = plt.figure(figsize=(14.4, 10.6), facecolor=FIG_BG)
-    ax = fig.add_axes([0.02, 0.02, 0.96, 0.92])
+    fig = plt.figure(figsize=(14.6, 13.4), facecolor=FIG_BG)
+    ax = fig.add_axes([0.02, 0.015, 0.96, 0.935])
     ax.set_xlim(0.0, 1.0)
     ax.set_ylim(0.0, 1.0)
     ax.axis("off")
 
     fig.suptitle(
-        f"{title_prefix} — Inferred Input / Output Text Samples",
+        f"{title_prefix} — Inferred Input / Output Text Samples (6 Pure-NLP Tasks)",
         fontsize=14.5,
         fontweight="bold",
         color=DARK,
-        y=0.975,
+        y=0.978,
     )
 
     if not eval_rows and not inf_rows:
@@ -840,10 +936,10 @@ def plot_sample_showcase(
         )
         return _save_jpg(fig, out_dir / "06_inference_samples.jpg")
 
-    # Top section: Validation autoregressive generations
+    # Top section: Validation autoregressive generations (up to 6 task cards)
     ax.text(
         0.02,
-        0.978,
+        0.985,
         "Autoregressive Validation Samples (INPUT → TARGET / OUTPUT)",
         ha="left",
         va="top",
@@ -852,9 +948,10 @@ def plot_sample_showcase(
         color=BLUE,
     )
     if eval_rows:
-        card_h = 0.106
-        gap = 0.022
-        y_cursor = 0.936
+        n_eval = len(eval_rows)
+        card_h = min(0.084, 0.50 / max(n_eval, 1))
+        gap = 0.016
+        y_cursor = 0.952
         for item in eval_rows:
             _draw_sample_card(
                 ax,
@@ -872,9 +969,10 @@ def plot_sample_showcase(
         ax.text(0.5, 0.72, "Awaiting first evaluation generation...", ha="center", va="center", fontsize=10, color="#94A3B8", style="italic")
 
     # Bottom section: Standalone inference (or latest train fallback)
+    bottom_header_y = 0.348 if show_bottom_ref else 0.330
     ax.text(
         0.02,
-        0.425,
+        bottom_header_y,
         bottom_label,
         ha="left",
         va="top",
@@ -883,9 +981,9 @@ def plot_sample_showcase(
         color=bottom_accent,
     )
     if inf_rows:
-        card_h = 0.086 if show_bottom_ref else 0.078
-        gap = 0.012 if show_bottom_ref else 0.020
-        y_cursor = 0.392 if show_bottom_ref else 0.376
+        card_h = 0.072 if show_bottom_ref else 0.064
+        gap = 0.010 if show_bottom_ref else 0.013
+        y_cursor = bottom_header_y - 0.026
         for item in inf_rows:
             _draw_sample_card(
                 ax,
@@ -900,7 +998,7 @@ def plot_sample_showcase(
             )
             y_cursor -= card_h + gap
     else:
-        ax.text(0.5, 0.24, "Awaiting inference samples...", ha="center", va="center", fontsize=10, color="#94A3B8", style="italic")
+        ax.text(0.5, 0.18, "Awaiting inference samples...", ha="center", va="center", fontsize=10, color="#94A3B8", style="italic")
 
     return _save_jpg(fig, out_dir / "06_inference_samples.jpg")
 

@@ -1,5 +1,5 @@
-# Pure-NLP Multi-Task Simultaneous 4-Dataset Training Config (~3.57M train examples, ZERO math)
-# Tasks: EN->UR Translation (30%) + DE->EN Translation (25%) + WikiText Completion (25%) + Dialogue Summarization SAMSum (20%)
+# Pure-NLP Multi-Task 6-Task Training Config (~4.57M raw rows, ZERO math)
+# Tasks: EN->UR (20%) + EN->AR (20%) + DE->EN (16%) + WikiText Completion (15%) + SAMSum (14%) + YAML Auto-Enabled MLM (15%)
 
 model:
   vocab_size: 32128
@@ -67,7 +67,7 @@ precision:
 
 data:
   dataset_type: multi_seq2seq
-  dataset_name: nlp-multitask-4x
+  dataset_name: nlp-multitask-6x
   dataset_config: null
   streaming: false
   cache_dir: datasets/.hf_cache
@@ -90,7 +90,19 @@ data:
       nested_translation_key: translation
       task_mode: pair
       task_prefix: "translate English to Urdu: "
-      weight: 0.30
+      weight: 0.20
+    - name: opus_en_ar
+      dataset_name: Helsinki-NLP/opus-100
+      dataset_config: ar-en
+      local_dir: datasets/opus100_ar_en
+      train_split: train
+      val_split: validation
+      src_field: en
+      tgt_field: ar
+      nested_translation_key: translation
+      task_mode: pair
+      task_prefix: "translate English to Arabic: "
+      weight: 0.20
     - name: opus_de_en
       dataset_name: Helsinki-NLP/opus-100
       dataset_config: de-en
@@ -102,7 +114,7 @@ data:
       nested_translation_key: translation
       task_mode: pair
       task_prefix: "translate German to English: "
-      weight: 0.25
+      weight: 0.16
     - name: wikitext_completion
       dataset_name: Salesforce/wikitext
       dataset_config: wikitext-103-raw-v1
@@ -114,7 +126,7 @@ data:
       nested_translation_key: null
       task_mode: text_completion
       task_prefix: "complete text: "
-      weight: 0.25
+      weight: 0.15
     - name: samsum
       dataset_name: knkarthick/samsum
       dataset_config: null
@@ -126,7 +138,16 @@ data:
       nested_translation_key: null
       task_mode: pair
       task_prefix: "summarize dialogue: "
-      weight: 0.20
+      weight: 0.14
+
+mlm:
+  enabled: true
+  mask_prob: 0.15
+  replace_mask_prob: 0.80
+  replace_random_prob: 0.10
+  encoder_loss_weight: 0.25
+  task_weight: 0.15
+  task_prefix: "fill masks: "
 
 optim:
   lr: 7.0e-4
@@ -154,7 +175,7 @@ train:
   auto_plot_jpg: true
   plot_every: 50
   max_gen_tokens: 48
-  num_gen_samples: 16
+  num_gen_samples: 24
   sample_log_every: 100
   num_logged_train_samples: 4
-  num_logged_eval_samples: 4
+  num_logged_eval_samples: 6

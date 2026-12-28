@@ -125,6 +125,8 @@ class InferenceEngine:
         temperature: float = 0.0,
         top_p: float = 1.0,
         early_exit: bool = False,
+        repetition_penalty: float = 1.18,
+        no_repeat_ngram_size: int = 3,
     ) -> list[InferenceResult]:
         """Generate predictions for one or more strings and log every sample."""
         items = [texts] if isinstance(texts, str) else list(texts)
@@ -162,6 +164,8 @@ class InferenceEngine:
                 temperature=temperature,
                 top_p=top_p,
                 early_exit=early_exit,
+                repetition_penalty=repetition_penalty,
+                no_repeat_ngram_size=no_repeat_ngram_size,
             )
             # Capture cross-depth router weights from a single forward inspection when enabled.
             router_w: Optional[list[float]] = None
