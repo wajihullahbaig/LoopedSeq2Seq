@@ -15,7 +15,7 @@ os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
 import torch
 
 from looped_seq2seq.config import ExperimentConfig
-from looped_seq2seq.data.datasets import download_hf_dataset
+from looped_seq2seq.data.datasets import download_all_datasets
 from looped_seq2seq.inference import InferenceEngine
 from looped_seq2seq.logging_utils import inspect_gpu_vram, setup_logger
 from looped_seq2seq.metrics.plotter import plot_depth_sweep, plot_metrics_from_jsonl
@@ -206,8 +206,9 @@ def _cmd_download_dataset(args: argparse.Namespace) -> None:
     cfg = ExperimentConfig.from_yaml(args.config)
     if args.override:
         cfg = cfg.with_overrides(args.override)
-    local_path = download_hf_dataset(cfg.data, logger=logger)
-    logger.info("Dataset ready at %s", local_path)
+    local_paths = download_all_datasets(cfg.data, logger=logger, vocab_size=cfg.model.vocab_size)
+    for local_path in local_paths:
+        logger.info("Dataset ready at %s", local_path)
 
 
 def _cmd_plot_metrics(args: argparse.Namespace) -> None:

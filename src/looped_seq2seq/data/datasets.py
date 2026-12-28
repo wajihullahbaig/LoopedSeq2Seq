@@ -11,9 +11,14 @@ from typing import Any, Iterator, Optional
 import torch
 from torch.utils.data import DataLoader, Dataset, IterableDataset
 
-from looped_seq2seq.config import DataConfig, ModelConfig
+from looped_seq2seq.config import DataConfig, DataSourceSpec, ModelConfig
 from looped_seq2seq.data.collator import Seq2SeqCollator
-from looped_seq2seq.data.tokenizer import HFTokenizerWrapper, TokenizerWrapper
+from looped_seq2seq.data.tokenizer import (
+    HFTokenizerWrapper,
+    LocalBPETokenizer,
+    TokenizerWrapper,
+    train_bpe_tokenizer_from_texts,
+)
 
 
 def corrupt_spans(
@@ -130,6 +135,141 @@ def download_hf_dataset(
     return local_path
 
 
+def ensure_local_bpe_tokenizer(
+    data_cfg: DataConfig,
+    vocab_size: int = 32128,
+    samples_per_source: int = 60000,
+    logger: Optional[logging.Logger] = None,
+) -> Path:
+    """Ensure a local ByteLevel BPE JSON tokenizer exists, training it from local NLP datasets if needed."""
+    log = logger if logger is not None else logging.getLogger("looped_seq2seq.data")
+    out_path = Path(data_cfg.tokenizer_name)
+    if out_path.exists():
+        log.info("Local BPE tokenizer already present at %s", out_path)
+        return out_path
+
+    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    from datasets import load_from_disk
+
+    def _iter_corpus_texts() -> Iterator[str]:
+        if data_cfg.dataset_type == "multi_seq2seq":
+            for spec in data_cfg.sources:
+                if spec.task_prefix:
+                    yield spec.task_prefix.strip()
+                local_path = Path(spec.local_dir) if spec.local_dir else (Path("datasets") / spec.name)
+                if not (local_path / "dataset_dict.json").exists():
+                    continue
+                ds_dict = load_from_disk(str(local_path))
+                split = ds_dict[spec.train_split]
+                emitted = 0
+                for idx in range(len(split)):
+                    if emitted >= samples_per_source:
+                        break
+                    row = split[idx]
+                    if spec.task_mode == "text_completion":
+                        text = row.get(spec.src_field)
+                        if not isinstance(text, str):
+                            continue
+                        cleaned = text.strip()
+                        if (
+                            not cleaned
+                            or (cleaned.startswith("=") and cleaned.endswith("="))
+                            or len(cleaned.split()) < 12
+                        ):
+                            continue
+                        yield cleaned
+                        emitted += 1
+                    else:
+                        sub_cfg = DataConfig(
+                            src_field=spec.src_field,
+                            tgt_field=spec.tgt_field,
+                            nested_translation_key=spec.nested_translation_key,
+                        )
+                        pair = _extract_seq2seq_pair(row, sub_cfg)
+                        if pair is None:
+                            continue
+                        yield pair[0]
+                        yield pair[1]
+                        emitted += 1
+        elif data_cfg.local_dir and (Path(data_cfg.local_dir) / "dataset_dict.json").exists():
+            ds_dict = load_from_disk(str(data_cfg.local_dir))
+            split = ds_dict[data_cfg.train_split]
+            emitted = 0
+            for idx in range(len(split)):
+                if emitted >= samples_per_source:
+                    break
+                row = split[idx]
+                pair = _extract_seq2seq_pair(row, data_cfg)
+                if pair is None:
+                    continue
+                yield pair[0]
+                yield pair[1]
+                emitted += 1
+
+    log.info(
+        "Training ByteLevel BPE tokenizer (vocab_size=%d, samples_per_source=%d) -> %s",
+        vocab_size,
+        samples_per_source,
+        out_path,
+    )
+    trained_path = train_bpe_tokenizer_from_texts(
+        _iter_corpus_texts(),
+        output_path=out_path,
+        vocab_size=vocab_size,
+    )
+    tok = LocalBPETokenizer(trained_path)
+    probes = [
+        ("en", "Translate this sentence cleanly into natural prose."),
+        ("ur", "آج موسم بہت خوشگوار ہے۔"),
+        ("de", "Guten Morgen, wie geht es dir heute?"),
+    ]
+    for lang, sample in probes:
+        ids = tok.encode(sample, max_length=128, add_eos=False)
+        unks = sum(1 for tid in ids if tid == tok.unk_token_id)
+        decoded = tok.decode(ids, skip_special_tokens=True)
+        log.info(
+            "Tokenizer probe [%s]: len=%d unks=%d roundtrip_ok=%s",
+            lang,
+            len(ids),
+            unks,
+            decoded == sample,
+        )
+    return trained_path
+
+
+def download_all_datasets(
+    data_cfg: DataConfig,
+    logger: Optional[logging.Logger] = None,
+    vocab_size: int = 32128,
+) -> list[Path]:
+    """Download single or all multi-task HuggingFace datasets locally into ``datasets/``."""
+    if data_cfg.dataset_type == "multi_seq2seq":
+        paths: list[Path] = []
+        for spec in data_cfg.sources:
+            sub_cfg = DataConfig(
+                dataset_type="hf_seq2seq",
+                dataset_name=spec.dataset_name,
+                dataset_config=spec.dataset_config,
+                train_split=spec.train_split,
+                val_split=spec.val_split,
+                src_field=spec.src_field,
+                tgt_field=spec.tgt_field,
+                nested_translation_key=spec.nested_translation_key,
+                task_mode=spec.task_mode,
+                streaming=False,
+                cache_dir=data_cfg.cache_dir,
+                local_dir=spec.local_dir or str(Path("datasets") / spec.name),
+            )
+            paths.append(download_hf_dataset(sub_cfg, logger=logger))
+        if data_cfg.tokenizer_name.endswith(".json"):
+            ensure_local_bpe_tokenizer(data_cfg, vocab_size=vocab_size, logger=logger)
+        return paths
+    paths = [download_hf_dataset(data_cfg, logger=logger)]
+    if data_cfg.tokenizer_name.endswith(".json"):
+        ensure_local_bpe_tokenizer(data_cfg, vocab_size=vocab_size, logger=logger)
+    return paths
+
+
 def _extract_seq2seq_pair(row: dict[str, Any], data_cfg: DataConfig) -> Optional[tuple[str, str]]:
     nested_key = data_cfg.nested_translation_key
     src_obj = row.get(nested_key) if nested_key and isinstance(row.get(nested_key), dict) else row
@@ -144,6 +284,27 @@ def _extract_seq2seq_pair(row: dict[str, Any], data_cfg: DataConfig) -> Optional
     return src_text, tgt_text
 
 
+def _extract_text_completion_pair(
+    row: dict[str, Any],
+    data_cfg: DataConfig,
+    index: int,
+) -> Optional[tuple[str, str]]:
+    text = row.get(data_cfg.src_field)
+    if not isinstance(text, str):
+        return None
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("=") and cleaned.endswith("="):
+        return None
+    words = cleaned.split()
+    if len(words) < 12:
+        return None
+    ratio = random.Random(int(index) * 7919 + 31).uniform(0.38, 0.55)
+    cut = max(4, min(len(words) - 4, int(round(len(words) * ratio))))
+    return " ".join(words[:cut]), " ".join(words[cut:])
+
+
 class HFSeq2SeqMapDataset(Dataset):
     """Memory-mapped Arrow seq2seq dataset loaded from local ``datasets/`` directory."""
 
@@ -152,38 +313,97 @@ class HFSeq2SeqMapDataset(Dataset):
         hf_split: Any,
         data_cfg: DataConfig,
         tokenizer: TokenizerWrapper,
+        task_prefix: str = "",
+        task_name: str = "",
     ) -> None:
         super().__init__()
         self.hf_split = hf_split
         self.data_cfg = data_cfg
         self.tokenizer = tokenizer
+        self.task_prefix = task_prefix
+        self.task_name = task_name
 
     def __len__(self) -> int:
         return len(self.hf_split)
 
     def __getitem__(self, index: int) -> dict[str, Any]:
-        row = self.hf_split[int(index)]
-        pair = _extract_seq2seq_pair(row, self.data_cfg)
-        if pair is None:
-            # Rare blank row fallback: borrow next valid example deterministically.
-            fallback_idx = (int(index) + 1) % len(self.hf_split)
-            pair = _extract_seq2seq_pair(self.hf_split[fallback_idx], self.data_cfg)
+        n_rows = len(self.hf_split)
+        pair: Optional[tuple[str, str]] = None
+        for offset in range(min(64, n_rows)):
+            cand_idx = (int(index) + offset) % n_rows
+            row = self.hf_split[cand_idx]
+            if self.data_cfg.task_mode == "text_completion":
+                pair = _extract_text_completion_pair(row, self.data_cfg, cand_idx)
+            else:
+                pair = _extract_seq2seq_pair(row, self.data_cfg)
+            if pair is not None:
+                break
         if pair is None:
             return {
                 "src_ids": [self.tokenizer.eos_token_id],
                 "tgt_ids": [self.tokenizer.eos_token_id],
-                "src_text": "",
+                "src_text": self.task_prefix,
                 "tgt_text": "",
+                "task": self.task_name,
             }
         src_text, tgt_text = pair
-        src_ids = self.tokenizer.encode(src_text, max_length=self.data_cfg.max_src_len)
+        full_src = f"{self.task_prefix}{src_text}" if self.task_prefix else src_text
+        src_ids = self.tokenizer.encode(full_src, max_length=self.data_cfg.max_src_len)
         tgt_ids = self.tokenizer.encode(tgt_text, max_length=self.data_cfg.max_tgt_len)
         return {
             "src_ids": src_ids,
             "tgt_ids": tgt_ids,
-            "src_text": src_text,
+            "src_text": full_src,
             "tgt_text": tgt_text,
+            "task": self.task_name,
         }
+
+
+class MultiTaskSeq2SeqDataset(Dataset):
+    """Simultaneous weight-balanced (train) or round-robin (val) multi-dataset mixture."""
+
+    def __init__(
+        self,
+        sources: list[tuple[str, HFSeq2SeqMapDataset, float]],
+        length: int,
+        balanced_round_robin: bool = False,
+        seed: int = 42,
+    ) -> None:
+        super().__init__()
+        if not sources:
+            raise ValueError("MultiTaskSeq2SeqDataset requires at least one source")
+        self.sources = sources
+        self.length = int(length)
+        self.balanced_round_robin = balanced_round_robin
+        self.seed = int(seed)
+        total_w = sum(w for _, _, w in sources)
+        cum = 0.0
+        self._cdf: list[float] = []
+        for _, _, w in sources:
+            cum += w / total_w
+            self._cdf.append(cum)
+        self._cdf[-1] = 1.0
+
+    def __len__(self) -> int:
+        return self.length
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        if self.balanced_round_robin:
+            src_idx = int(index) % len(self.sources)
+            item_pos = int(index) // len(self.sources)
+            _, ds, _ = self.sources[src_idx]
+            return ds[item_pos % len(ds)]
+
+        rng = random.Random(self.seed * 1_000_003 + int(index) * 131 + 17)
+        u = rng.random()
+        src_idx = 0
+        for i, edge in enumerate(self._cdf):
+            if u <= edge:
+                src_idx = i
+                break
+        _, ds, _ = self.sources[src_idx]
+        item_idx = rng.randrange(len(ds))
+        return ds[item_idx]
 
 
 class HFSeq2SeqIterableDataset(IterableDataset):
@@ -404,6 +624,81 @@ def build_dataloaders(
         )
         val_loader = DataLoader(
             val_ds,
+            batch_size=batch_size,
+            shuffle=False,
+            collate_fn=collator,
+            num_workers=data_cfg.num_workers,
+            pin_memory=True,
+            drop_last=False,
+        )
+        return train_loader, val_loader
+
+    if data_cfg.dataset_type == "multi_seq2seq":
+        os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+        from datasets import load_from_disk
+
+        local_paths = download_all_datasets(data_cfg)
+        train_sources: list[tuple[str, HFSeq2SeqMapDataset, float]] = []
+        val_sources: list[tuple[str, HFSeq2SeqMapDataset, float]] = []
+        for spec, local_path in zip(data_cfg.sources, local_paths):
+            ds_dict = load_from_disk(str(local_path))
+            sub_cfg = DataConfig(
+                dataset_type="hf_seq2seq",
+                dataset_name=spec.dataset_name,
+                dataset_config=spec.dataset_config,
+                train_split=spec.train_split,
+                val_split=spec.val_split,
+                src_field=spec.src_field,
+                tgt_field=spec.tgt_field,
+                nested_translation_key=spec.nested_translation_key,
+                task_mode=spec.task_mode,
+                streaming=False,
+                cache_dir=data_cfg.cache_dir,
+                local_dir=str(local_path),
+                max_src_len=data_cfg.max_src_len,
+                max_tgt_len=data_cfg.max_tgt_len,
+            )
+            tr_ds = HFSeq2SeqMapDataset(
+                ds_dict[spec.train_split],
+                data_cfg=sub_cfg,
+                tokenizer=tokenizer,
+                task_prefix=spec.task_prefix,
+                task_name=spec.name,
+            )
+            va_ds = HFSeq2SeqMapDataset(
+                ds_dict[spec.val_split],
+                data_cfg=sub_cfg,
+                tokenizer=tokenizer,
+                task_prefix=spec.task_prefix,
+                task_name=spec.name,
+            )
+            train_sources.append((spec.name, tr_ds, spec.weight))
+            val_sources.append((spec.name, va_ds, spec.weight))
+
+        train_mix = MultiTaskSeq2SeqDataset(
+            train_sources,
+            length=data_cfg.virtual_epoch_size,
+            balanced_round_robin=False,
+            seed=seed,
+        )
+        val_len = max(512, min(4000, sum(len(ds) for _, ds, _ in val_sources)))
+        val_mix = MultiTaskSeq2SeqDataset(
+            val_sources,
+            length=val_len,
+            balanced_round_robin=True,
+            seed=seed + 10_000,
+        )
+        train_loader = DataLoader(
+            train_mix,
+            batch_size=batch_size,
+            shuffle=False,  # Deterministic seeded weighting inside MultiTaskSeq2SeqDataset
+            collate_fn=collator,
+            num_workers=data_cfg.num_workers,
+            pin_memory=True,
+            drop_last=True,
+        )
+        val_loader = DataLoader(
+            val_mix,
             batch_size=batch_size,
             shuffle=False,
             collate_fn=collator,

@@ -87,6 +87,10 @@ class InferenceEngine:
                 f"Checkpoint {checkpoint_path} has no embedded config; pass config_path explicitly."
             )
 
+        if cfg.data.tokenizer_name.endswith(".json") and not Path(cfg.data.tokenizer_name).exists():
+            run_tok = Path(checkpoint_path).parent.parent / "tokenizer.json"
+            if run_tok.exists():
+                cfg.data.tokenizer_name = str(run_tok)
         tokenizer = build_tokenizer(cfg.data, cfg.model)
         model = LoopedSeq2SeqModel(cfg.model).to(target_device)
         meta = CheckpointManager.load(

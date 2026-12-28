@@ -17,110 +17,169 @@ A clean, modular, strictly-typed **Dual-Looped Encoder–Decoder Transformer** w
 ### 1. Dual-Looped Encoder–Decoder Architecture
 
 ```mermaid
-flowchart TB
-    classDef inputNode fill:#E0F2FE,stroke:#0284C7,stroke-width:1.5px,color:#0F172A
-    classDef encNode fill:#EEF2FF,stroke:#4F46E5,stroke-width:1.8px,color:#1E1B4B
-    classDef bankNode fill:#CCFBF1,stroke:#0D9488,stroke-width:1.8px,color:#134E4A
-    classDef decNode fill:#F5F3FF,stroke:#7C3AED,stroke-width:1.8px,color:#2E1065
-    classDef lossNode fill:#FFE4E6,stroke:#E11D48,stroke-width:1.8px,color:#881337
+flowchart LR
+    classDef io fill:#0F172A,stroke:#334155,stroke-width:1.5px,color:#F8FAFC
+    classDef enc fill:#EEF2FF,stroke:#4F46E5,stroke-width:2px,color:#1E1B4B
+    classDef encCore fill:#E0E7FF,stroke:#3730A3,stroke-width:2.5px,color:#1E1B4B
+    classDef bank fill:#F0FDFA,stroke:#0D9488,stroke-width:2px,color:#134E4A
+    classDef dec fill:#F5F3FF,stroke:#7C3AED,stroke-width:2px,color:#2E1065
+    classDef decCore fill:#EDE9FE,stroke:#5B21B6,stroke-width:2.5px,color:#2E1065
+    classDef obj fill:#FFF1F2,stroke:#E11D48,stroke-width:2px,color:#881337
 
-    SRC["Source Tokens (B, S)"]:::inputNode
-    TGT["Shifted Target Tokens [BOS, y0..yL-2]"]:::inputNode
+    SRC(["Source Tokens"]):::io
 
-    subgraph ENC["Looped Transformer Encoder (Prelude -> Core x T_enc -> Coda)"]
-        SE["Embed + Zero-Safe RMSNorm"]:::encNode
-        EP["Prelude (1 Sandwich Block)"]:::encNode
-        EC["Shared Core (2 Blocks x T_enc loops)"]:::encNode
-        ECO["Coda (1 Block) + Final RMSNorm"]:::encNode
-        SE --> EP --> EC --> ECO
+    subgraph S_ENC["Looped Encoder  ·  14 Eff. Layers @ T=6"]
+        direction TB
+        EP["Prelude (1 Block) + Zero-Safe RMSNorm"]:::enc
+        EC["Shared Core (2 Blocks × T_enc)"]:::encCore
+        ECO["Coda (1 Block) + Final RMSNorm"]:::enc
+        EP ==> EC ==> ECO
     end
 
-    subgraph MEM["Multi-Depth Encoder Memory Bank & Router (Novelty 1)"]
-        M0["Surface Memory (Post-Prelude)"]:::bankNode
-        M1["Mid Memory (t = T_enc / 2)"]:::bankNode
-        M2["Deep Memory (Post-Coda)"]:::bankNode
-        RTR["CrossDepthMemoryRouter (FP32 Softmax)"]:::bankNode
+    subgraph S_MEM["Memory Bank  ·  Novelty 1"]
+        direction TB
+        M0["Surface Memory (post-prelude)"]:::bank
+        M1["Mid Memory (t = T_enc / 2)"]:::bank
+        M2["Deep Memory (post-coda)"]:::bank
+        RTR{{"CrossDepthMemoryRouter\nFP32 Softmax Blend"}}:::bank
         M0 --> RTR
         M1 --> RTR
         M2 --> RTR
     end
 
-    subgraph DEC["Looped Transformer Decoder (Prelude -> Core x T_dec -> Coda)"]
-        TE["Embed + Zero-Safe RMSNorm"]:::decNode
-        DP["Prelude (1 Sandwich Block)"]:::decNode
-        DC["Shared Core (2 Blocks x T_dec loops)"]:::decNode
-        DCO["Coda (1 Block) + Final RMSNorm"]:::decNode
-        TE --> DP --> DC --> DCO
+    subgraph S_DEC["Looped Decoder  ·  14 Eff. Layers @ T=6"]
+        direction TB
+        DP["Prelude (1 Block) + BOS 32100"]:::dec
+        DC["Shared Core (2 Blocks × T_dec)"]:::decCore
+        DCO["Coda (1 Block) + Final RMSNorm"]:::dec
+        DP ==> DC ==> DCO
     end
 
-    subgraph OBJ["FP32 Streaming Objective & Regularizers"]
-        LM["Tied LM Head (Soft-Capped FP32)"]:::lossNode
-        OURO["Streaming Ouro CE + KL(p || Uniform)"]:::lossNode
-        CON["Contractive Trajectory Loss (Novelty 2)"]:::lossNode
-        LM --> OURO
+    subgraph S_OBJ["FP32 Streaming Objective"]
+        direction TB
+        LM["Tied LM Head\nSoft-Capped FP32"]:::obj
+        OURO["Ouro Weighted CE\n+ KL(p ‖ Uniform)"]:::obj
+        CON["Contractive Loss\n(Novelty 2)"]:::obj
+        LM ==> OURO
     end
 
-    SRC --> SE
-    TGT --> TE
+    TGT(["Target Tokens"]):::io
+
+    SRC ==> EP
+    TGT ==> DP
     EP -.-> M0
     EC -.-> M1
-    ECO --> M2
-    RTR -->|"Per-loop blended memory"| DC
+    ECO ==> M2
+    RTR ==>|"per-loop memory"| DC
     ECO -.-> DCO
-    DCO --> LM
-    EC -.->|"Active BPTT deltas"| CON
-    DC -.->|"Active BPTT deltas"| CON
+    DCO ==> LM
+    EC -.->|"BPTT deltas"| CON
+    DC -.->|"BPTT deltas"| CON
+
+    style S_ENC fill:#F8FAFC,stroke:#6366F1,stroke-width:2px,color:#1E1B4B
+    style S_MEM fill:#F8FAFC,stroke:#14B8A6,stroke-width:2px,color:#134E4A
+    style S_DEC fill:#F8FAFC,stroke:#8B5CF6,stroke-width:2px,color:#2E1065
+    style S_OBJ fill:#F8FAFC,stroke:#F43F5E,stroke-width:2px,color:#881337
 ```
 
-### 2. Inside One Recurrent Core Loop Step `t`
+### 2. Anatomy of One Recurrent Core Loop Step `t`
+
+```mermaid
+flowchart TB
+    classDef state fill:#DBEAFE,stroke:#2563EB,stroke-width:2px,color:#1E3A8A
+    classDef cond fill:#EDE9FE,stroke:#7C3AED,stroke-width:1.8px,color:#4C1D95
+    classDef core fill:#E0E7FF,stroke:#4338CA,stroke-width:2.2px,color:#1E1B4B
+    classDef fp32 fill:#DCFCE7,stroke:#16A34A,stroke-width:2px,color:#14532D
+    classDef exit fill:#FEF3C7,stroke:#D97706,stroke-width:2px,color:#78350F
+
+    subgraph T1["1  ·  Inputs & Grounding"]
+        direction LR
+        S_IN(["Latent State sₜ₋₁"]):::state
+        X0(["Prelude Anchor x₀"]):::state
+        STEP(["Loop Index t"]):::cond
+    end
+
+    subgraph T2["2  ·  Huginn + RLD Conditioning"]
+        direction LR
+        II["InputInjectionAdapter\n0.5·RMS(s) + 0.5·RMS(x₀)"]:::cond
+        RDM["RecurrentDepthModulator\nAdaLN-Zero FiLM(t)"]:::cond
+        II ==> RDM
+    end
+
+    subgraph T3["3  ·  Sandwich-Norm Transformer Core"]
+        direction LR
+        SA["QK-Norm SDPA + RoPE"]:::core
+        CA["Cross-Attn (Decoder)"]:::core
+        FF["SwiGLU FFN"]:::core
+        SA ==> CA ==> FF
+    end
+
+    subgraph T4["4  ·  FP32 Stability & Adaptive Exit"]
+        direction LR
+        CLIP["Soft L2 Update Clip\nFP32 ‖Δₜ‖ ≤ τ"]:::fp32
+        INFI["InfiLoop O(1) Residual\nsₜ = (1−γₜ)sₜ₋₁ + γₜhₜ"]:::fp32
+        GATE{{"Ouro Exit Gate\npₜ & Early-Exit"}}:::exit
+        S_OUT(["Updated State sₜ"]):::state
+        CLIP ==> INFI ==> S_OUT
+        INFI -.-> GATE
+    end
+
+    S_IN ==> II
+    X0 -.-> II
+    STEP -.-> RDM
+    RDM ==> SA
+    FF ==> CLIP
+    S_IN -.->|"skip"| CLIP
+    S_IN -.->|"stream Dₜ₋₁"| INFI
+
+    style T1 fill:#F8FAFC,stroke:#93C5FD,stroke-width:1.5px,color:#1E3A8A
+    style T2 fill:#F8FAFC,stroke:#A78BFA,stroke-width:1.5px,color:#4C1D95
+    style T3 fill:#F8FAFC,stroke:#818CF8,stroke-width:1.5px,color:#1E1B4B
+    style T4 fill:#F8FAFC,stroke:#4ADE80,stroke-width:1.5px,color:#14532D
+```
+
+### 3. Multi-Dataset Resumable FP16 System & Live Telemetry
 
 ```mermaid
 flowchart LR
-    classDef stateNode fill:#DBEAFE,stroke:#2563EB,stroke-width:1.6px,color:#1E3A8A
-    classDef modNode fill:#EDE9FE,stroke:#7C3AED,stroke-width:1.6px,color:#4C1D95
-    classDef blockNode fill:#E0E7FF,stroke:#4338CA,stroke-width:1.8px,color:#1E1B4B
-    classDef stabNode fill:#DCFCE7,stroke:#16A34A,stroke-width:1.6px,color:#14532D
-    classDef gateNode fill:#FEF3C7,stroke:#D97706,stroke-width:1.6px,color:#78350F
+    classDef data fill:#CCFBF1,stroke:#0D9488,stroke-width:1.8px,color:#134E4A
+    classDef guard fill:#FEF3C7,stroke:#D97706,stroke-width:2px,color:#78350F
+    classDef engine fill:#EEF2FF,stroke:#4F46E5,stroke-width:2.2px,color:#1E1B4B
+    classDef ckpt fill:#FFE4E6,stroke:#E11D48,stroke-width:1.8px,color:#881337
+    classDef out fill:#DCFCE7,stroke:#16A34A,stroke-width:1.8px,color:#14532D
 
-    S["State s_{t-1}"]:::stateNode
-    X0["Prelude Anchor x_0"]:::stateNode
-    II["InputInjectionAdapter"]:::modNode
-    RDM["RecurrentDepthModulator (AdaLN-zero)"]:::modNode
-    CORE["Sandwich RMSNorm + QK-Norm SDPA + SwiGLU"]:::blockNode
-    CLIP["Soft L2 Update Clip (FP32)"]:::stabNode
-    INFI["InfiLoop O(1) Residual (FP32)"]:::stabNode
-    GATE["Ouro AdaptiveExitGate (p_t)"]:::gateNode
-    SNEXT["State s_t"]:::stateNode
+    subgraph S_DATA["datasets/  (2.02M+ Local Arrow)"]
+        direction TB
+        D1["OPUS-100 DE→EN · 1.0M (35%)"]:::data
+        D2["OPUS-100 FR→EN · 1.0M (25%)"]:::data
+        D3["SAMSum Summary · 14.7K (20%)"]:::data
+        D4["GSM8K Math CoT · 7.5K (20%)"]:::data
+    end
 
-    S --> II
-    X0 --> II
-    II --> RDM --> CORE --> CLIP --> INFI --> SNEXT
-    S -.->|"Residual skip"| CLIP
-    S -.->|"Streaming D_{t-1}"| INFI
-    SNEXT -.-> GATE
-```
+    subgraph S_RUN["FP16 Engine  ·  RTX 5000 16 GB"]
+        direction TB
+        PRE["GPU Pre-Flight VRAM Check"]:::guard
+        AMP["FP16 Autocast (cache_enabled=False)\n+ Zero-Safe RMSNorm + GradScaler"]:::engine
+        CB["Circuit Breaker\nLR Backoff & Rollback"]:::guard
+        PRE ==> AMP
+        AMP -.->|"on NaN/Inf"| CB
+    end
 
-### 3. Resumable FP16 Training, Local `datasets/`, & Live `outputs/` Telemetry
+    subgraph S_SAVE["outputs/  (Atomic & Resumable)"]
+        direction TB
+        CK["Checkpoints (best / step / last_healthy)\nModel + AdamW + RNG + Tokens"]:::ckpt
+        LOG["train.log + metrics.jsonl\n+ TensorBoard + samples_*.jsonl"]:::out
+        JPG["6 Live JPG Plots (↓/↑ arrows)\n+ eval-depths + InferenceEngine"]:::out
+    end
 
-```mermaid
-flowchart LR
-    classDef preNode fill:#E0F2FE,stroke:#0284C7,stroke-width:1.6px,color:#0C4A6E
-    classDef dataNode fill:#CCFBF1,stroke:#0D9488,stroke-width:1.6px,color:#115E59
-    classDef trainNode fill:#F5F3FF,stroke:#7C3AED,stroke-width:1.6px,color:#4C1D95
-    classDef ckptNode fill:#FEF3C7,stroke:#D97706,stroke-width:1.6px,color:#78350F
-    classDef outNode fill:#DCFCE7,stroke:#16A34A,stroke-width:1.6px,color:#14532D
+    D1 & D2 & D3 & D4 ==> AMP
+    AMP ==> CK
+    CK -.->|"--resume auto"| AMP
+    AMP ==> LOG ==> JPG
 
-    VRAM["GPU Pre-Flight VRAM Check"]:::preNode
-    DS["Local Arrow datasets/ (OPUS-100 / WMT14 / C4)"]:::dataNode
-    AMP["FP16 Autocast + NumericalGuard + Circuit Breaker"]:::trainNode
-    CKPT["Atomic Checkpoints (RNG + Tokens + Scaler)"]:::ckptNode
-    TEL["outputs/: train.log + JSONL + TB + Live 6 JPGs"]:::outNode
-    SWEEP["eval-depths & Standalone InferenceEngine"]:::outNode
-
-    VRAM --> DS --> AMP --> CKPT
-    CKPT -.->|"--resume auto"| AMP
-    AMP --> TEL
-    CKPT --> SWEEP --> TEL
+    style S_DATA fill:#F8FAFC,stroke:#14B8A6,stroke-width:2px,color:#134E4A
+    style S_RUN fill:#F8FAFC,stroke:#6366F1,stroke-width:2px,color:#1E1B4B
+    style S_SAVE fill:#F8FAFC,stroke:#22C55E,stroke-width:2px,color:#14532D
 ```
 
 ---

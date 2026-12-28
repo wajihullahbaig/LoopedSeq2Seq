@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Sequence
+import os
+from pathlib import Path
+from typing import Iterable, Sequence
 
 from looped_seq2seq.config import DataConfig, ModelConfig
 
@@ -174,8 +176,101 @@ class AlgorithmicTokenizer(TokenizerWrapper):
         return "".join(chars).strip()
 
 
+class LocalBPETokenizer(TokenizerWrapper):
+    """Compact multilingual ByteLevel BPE tokenizer loaded from a local JSON file."""
+
+    SPECIALS = ("<pad>", "<bos>", "<eos>", "<unk>")
+
+    def __init__(self, path: str | Path) -> None:
+        from tokenizers import Tokenizer
+
+        tok_path = Path(path)
+        if not tok_path.exists():
+            raise FileNotFoundError(f"Local BPE tokenizer not found: {tok_path}")
+        self._path = tok_path
+        self._tok = Tokenizer.from_file(str(tok_path))
+        self._pad_id = int(self._tok.token_to_id("<pad>"))
+        self._bos_id = int(self._tok.token_to_id("<bos>"))
+        self._eos_id = int(self._tok.token_to_id("<eos>"))
+        self._unk_id = int(self._tok.token_to_id("<unk>"))
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    @property
+    def vocab_size(self) -> int:
+        return int(self._tok.get_vocab_size())
+
+    @property
+    def pad_token_id(self) -> int:
+        return self._pad_id
+
+    @property
+    def bos_token_id(self) -> int:
+        return self._bos_id
+
+    @property
+    def eos_token_id(self) -> int:
+        return self._eos_id
+
+    @property
+    def unk_token_id(self) -> int:
+        return self._unk_id
+
+    def encode(self, text: str, max_length: int, add_eos: bool = True) -> list[int]:
+        limit = max(1, max_length - (1 if add_eos else 0))
+        ids = list(self._tok.encode(text).ids)[:limit]
+        if add_eos and (not ids or ids[-1] != self._eos_id):
+            ids.append(self._eos_id)
+        return ids
+
+    def decode(self, ids: Sequence[int], skip_special_tokens: bool = True) -> str:
+        clean: list[int] = []
+        v_size = self.vocab_size
+        for raw_id in ids:
+            tid = int(raw_id)
+            if tid == self._eos_id and skip_special_tokens:
+                break
+            if skip_special_tokens and tid in (self._pad_id, self._bos_id, self._eos_id):
+                continue
+            if 0 <= tid < v_size:
+                clean.append(tid)
+        return str(self._tok.decode(clean, skip_special_tokens=skip_special_tokens)).strip()
+
+
+def train_bpe_tokenizer_from_texts(
+    texts: Iterable[str],
+    output_path: str | Path,
+    vocab_size: int = 32128,
+    min_frequency: int = 2,
+) -> Path:
+    """Train a ByteLevel BPE tokenizer from scratch and save it atomically as JSON."""
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+
+    tokenizer = Tokenizer(models.BPE(unk_token="<unk>"))
+    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tokenizer.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(
+        vocab_size=int(vocab_size),
+        min_frequency=int(min_frequency),
+        special_tokens=list(LocalBPETokenizer.SPECIALS),
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+    )
+    tokenizer.train_from_iterator(texts, trainer=trainer)
+
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+    tokenizer.save(str(tmp_path))
+    os.replace(tmp_path, out_path)
+    return out_path
+
+
 def build_tokenizer(data_cfg: DataConfig, model_cfg: ModelConfig) -> TokenizerWrapper:
     """Instantiate the appropriate tokenizer for the configured dataset type."""
     if data_cfg.dataset_type == "synthetic_reasoning":
         return AlgorithmicTokenizer(target_vocab_size=max(model_cfg.vocab_size, 64))
+    if data_cfg.tokenizer_name.endswith(".json"):
+        return LocalBPETokenizer(data_cfg.tokenizer_name)
     return HFTokenizerWrapper(data_cfg.tokenizer_name, cache_dir=data_cfg.cache_dir)

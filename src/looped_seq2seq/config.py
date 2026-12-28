@@ -146,10 +146,40 @@ class PrecisionConfig:
 
 
 @dataclass
-class DataConfig:
-    """Dataset, streaming, tokenization, and batching configuration."""
+class DataSourceSpec:
+    """Single dataset specification inside a simultaneous multi-task mixture."""
 
-    dataset_type: Literal["hf_seq2seq", "hf_span_corrupt", "synthetic_reasoning"] = "hf_seq2seq"
+    name: str
+    dataset_name: str
+    dataset_config: Optional[str] = None
+    local_dir: Optional[str] = None
+    train_split: str = "train"
+    val_split: str = "validation"
+    src_field: str = "de"
+    tgt_field: str = "en"
+    nested_translation_key: Optional[str] = None
+    task_prefix: str = ""
+    task_mode: Literal["pair", "text_completion"] = "pair"
+    weight: float = 1.0
+
+    def validate(self) -> None:
+        if not self.name or not self.dataset_name:
+            raise ValueError("Each DataSourceSpec requires non-empty 'name' and 'dataset_name'")
+        if self.task_mode not in ("pair", "text_completion"):
+            raise ValueError(
+                f"DataSourceSpec '{self.name}' task_mode invalid: {self.task_mode}"
+            )
+        if self.weight <= 0.0:
+            raise ValueError(f"DataSourceSpec '{self.name}' weight must be > 0, got {self.weight}")
+
+
+@dataclass
+class DataConfig:
+    """Dataset, streaming, multi-task mixture, tokenization, and batching configuration."""
+
+    dataset_type: Literal[
+        "hf_seq2seq", "hf_span_corrupt", "synthetic_reasoning", "multi_seq2seq"
+    ] = "hf_seq2seq"
     dataset_name: str = "wmt/wmt14"
     dataset_config: Optional[str] = "de-en"
     train_split: str = "train"
@@ -158,10 +188,13 @@ class DataConfig:
     tgt_field: str = "en"
     text_field: str = "text"
     nested_translation_key: Optional[str] = "translation"
+    task_mode: Literal["pair", "text_completion"] = "pair"
     streaming: bool = True
     cache_dir: str = "datasets/.hf_cache"
     local_dir: Optional[str] = None
     shuffle_buffer: int = 10000
+    sources: list[DataSourceSpec] = field(default_factory=list)
+    virtual_epoch_size: int = 500000
     tokenizer_name: str = "google/flan-t5-base"
     max_src_len: int = 192
     max_tgt_len: int = 192
@@ -175,8 +208,20 @@ class DataConfig:
     span_mean_length: float = 3.0
 
     def validate(self) -> None:
-        if self.dataset_type not in ("hf_seq2seq", "hf_span_corrupt", "synthetic_reasoning"):
+        if self.dataset_type not in (
+            "hf_seq2seq",
+            "hf_span_corrupt",
+            "synthetic_reasoning",
+            "multi_seq2seq",
+        ):
             raise ValueError(f"data.dataset_type invalid: {self.dataset_type}")
+        if self.dataset_type == "multi_seq2seq":
+            if not self.sources:
+                raise ValueError("data.sources must be non-empty when dataset_type='multi_seq2seq'")
+            for src in self.sources:
+                src.validate()
+        if self.task_mode not in ("pair", "text_completion"):
+            raise ValueError(f"data.task_mode invalid: {self.task_mode}")
         if self.max_src_len < 4 or self.max_tgt_len < 4:
             raise ValueError("data.max_src_len and data.max_tgt_len must be >= 4")
         if self.pad_to_multiple_of < 1:
@@ -333,6 +378,10 @@ def _coerce_value(value: Any, target_type: Any) -> Any:
         return _build_dataclass(target_type, value)
     if origin is tuple and isinstance(value, (list, tuple)):
         return tuple(value)
+    if origin is list and isinstance(value, list):
+        args = get_args(target_type)
+        if args and is_dataclass(args[0]):
+            return [_build_dataclass(args[0], item) if isinstance(item, dict) else item for item in value]
     if value is None:
         return None
     if origin is not None:

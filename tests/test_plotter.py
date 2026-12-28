@@ -8,9 +8,13 @@ from pathlib import Path
 from datasets import Dataset
 from PIL import Image
 
-from looped_seq2seq.config import DataConfig
-from looped_seq2seq.data.datasets import HFSeq2SeqMapDataset
-from looped_seq2seq.data.tokenizer import AlgorithmicTokenizer
+from looped_seq2seq.config import DataConfig, ExperimentConfig
+from looped_seq2seq.data.datasets import HFSeq2SeqMapDataset, MultiTaskSeq2SeqDataset
+from looped_seq2seq.data.tokenizer import (
+    AlgorithmicTokenizer,
+    LocalBPETokenizer,
+    train_bpe_tokenizer_from_texts,
+)
 from looped_seq2seq.metrics.plotter import (
     plot_depth_sweep,
     plot_metrics_from_jsonl,
@@ -165,3 +169,63 @@ def test_plot_sample_showcase(tmp_path: Path) -> None:
     with Image.open(out) as img:
         assert img.format == "JPEG"
         assert img.size[0] >= 1000
+
+
+def test_multi_task_seq2seq_dataset_and_yaml() -> None:
+    cfg_path = Path(__file__).resolve().parents[1] / "configs" / "multitask_16gb.yaml"
+    exp = ExperimentConfig.from_yaml(cfg_path)
+    assert exp.data.dataset_type == "multi_seq2seq"
+    assert len(exp.data.sources) == 4
+    source_names = {s.name for s in exp.data.sources}
+    assert "gsm8k" not in source_names
+    assert "opus_en_ur" in source_names
+    assert "wikitext_completion" in source_names
+
+    tok = AlgorithmicTokenizer(64)
+    ds_a = HFSeq2SeqMapDataset(
+        Dataset.from_dict({"de": ["hallo", "welt"], "en": ["hello", "world"]}),
+        data_cfg=DataConfig(src_field="de", tgt_field="en", nested_translation_key=None, max_src_len=48, max_tgt_len=32),
+        tokenizer=tok,
+        task_prefix="de: ",
+        task_name="de_en",
+    )
+    ds_b = HFSeq2SeqMapDataset(
+        Dataset.from_dict({"text": ["= Header =", "  ", "one two three four five six seven eight nine ten eleven twelve thirteen fourteen"]}),
+        data_cfg=DataConfig(src_field="text", tgt_field="text", nested_translation_key=None, task_mode="text_completion", max_src_len=64, max_tgt_len=64),
+        tokenizer=tok,
+        task_prefix="complete: ",
+        task_name="wiki",
+    )
+    mix_rr = MultiTaskSeq2SeqDataset([("de_en", ds_a, 0.5), ("wiki", ds_b, 0.5)], length=4, balanced_round_robin=True)
+    assert mix_rr[0]["src_text"].startswith("de: ")
+    assert mix_rr[1]["src_text"].startswith("complete: ")
+    assert "Header" not in mix_rr[1]["src_text"]
+    assert mix_rr[1]["tgt_text"]
+    mix_w = MultiTaskSeq2SeqDataset([("de_en", ds_a, 0.7), ("wiki", ds_b, 0.3)], length=20, balanced_round_robin=False, seed=7)
+    tasks_seen = {mix_w[i]["task"] for i in range(20)}
+    assert tasks_seen == {"de_en", "wiki"}
+
+
+def test_local_bpe_tokenizer_urdu_multilingual_roundtrip(tmp_path: Path) -> None:
+    corpus = [
+        "translate English to Urdu: The weather is very pleasant today.",
+        "آج موسم بہت خوشگوار ہے۔",
+        "translate German to English: Guten Morgen, wie geht es dir heute?",
+        "complete text: The quick brown fox jumps over the lazy dog in the park.",
+    ] * 8
+    tok_path = train_bpe_tokenizer_from_texts(
+        corpus,
+        output_path=tmp_path / "test_bpe.json",
+        vocab_size=1024,
+        min_frequency=1,
+    )
+    tok = LocalBPETokenizer(tok_path)
+    assert (tok.pad_token_id, tok.bos_token_id, tok.eos_token_id, tok.unk_token_id) == (0, 1, 2, 3)
+    for sample in (
+        "The weather is very pleasant today.",
+        "آج موسم بہت خوشگوار ہے۔",
+        "Guten Morgen, wie geht es dir heute?",
+    ):
+        ids = tok.encode(sample, max_length=128, add_eos=False)
+        assert all(tid != tok.unk_token_id for tid in ids)
+        assert tok.decode(ids, skip_special_tokens=True) == sample

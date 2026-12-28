@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import random
+import shutil
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -152,6 +153,12 @@ class Trainer:
         )
 
         config.to_yaml(self.output_dir / "config.yaml")
+        if config.data.tokenizer_name.endswith(".json"):
+            tok_src = Path(config.data.tokenizer_name)
+            if tok_src.exists():
+                tok_dst = self.output_dir / "tokenizer.json"
+                if tok_src.resolve() != tok_dst.resolve():
+                    shutil.copy2(tok_src, tok_dst)
 
         self.ckpt_manager = CheckpointManager(
             output_dir=self.output_dir,

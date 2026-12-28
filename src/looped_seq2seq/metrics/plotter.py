@@ -16,6 +16,10 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import FancyBboxPatch
 import numpy as np
 
+# Prefer DejaVu Sans for arrows (↓/↑/→) with Windows Tahoma/Arial/Segoe UI fallback for Urdu/Arabic.
+plt.rcParams["font.sans-serif"] = ["DejaVu Sans", "Tahoma", "Arial", "Segoe UI"]
+plt.rcParams["font.family"] = "sans-serif"
+
 # Modern colorblind-safe palette
 BLUE = "#2563EB"
 RED = "#DC2626"
@@ -870,7 +874,7 @@ def plot_sample_showcase(
     # Bottom section: Standalone inference (or latest train fallback)
     ax.text(
         0.02,
-        0.415,
+        0.425,
         bottom_label,
         ha="left",
         va="top",
@@ -879,9 +883,9 @@ def plot_sample_showcase(
         color=bottom_accent,
     )
     if inf_rows:
-        card_h = 0.095 if show_bottom_ref else 0.078
-        gap = 0.020
-        y_cursor = 0.376
+        card_h = 0.086 if show_bottom_ref else 0.078
+        gap = 0.012 if show_bottom_ref else 0.020
+        y_cursor = 0.392 if show_bottom_ref else 0.376
         for item in inf_rows:
             _draw_sample_card(
                 ax,
