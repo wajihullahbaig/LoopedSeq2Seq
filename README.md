@@ -5,7 +5,8 @@
 ![PyTorch](https://img.shields.io/badge/PyTorch-2.5.1-EE4C2C?logo=pytorch&logoColor=white)
 ![Precision](https://img.shields.io/badge/Precision-FP16%20Safe-059669)
 ![GPU](https://img.shields.io/badge/VRAM-16%20GB%20RTX%205000-2563EB)
-![Tests](https://img.shields.io/badge/Tests-28%2F28%20Passing-16A34A)
+![Tests](https://img.shields.io/badge/Tests-35%2F35%20Passing-16A34A)
+![Tasks](https://img.shields.io/badge/Tasks-6%20Pure%20NLP%20%2B%20MLM-0D9488)
 ![From Scratch](https://img.shields.io/badge/Architecture-Pure%20PyTorch%20From%20Scratch-7C3AED)
 
 A clean, modular, strictly-typed **Dual-Looped Encoder–Decoder Transformer** written from scratch in pure PyTorch, where **both the encoder and the decoder** iterate a weight-shared recurrent core across latent thought steps. Synthesizing breakthroughs from 2025–2026 looped-transformer literature with two toggleable dual-looped novelties, **LoopedSeq2Seq** scales effective depth up to **34 + 34 = 68 layers (~287M effective parameters)** from a compact **50.6M physical parameter** footprint—trained safely in **FP16** with zero overflows, full checkpoint resumability, cumulative token tracking, loop-depth sweeps, and live publication-grade `.jpg` telemetry plots.
@@ -148,18 +149,20 @@ flowchart LR
     classDef ckpt fill:#FFE4E6,stroke:#E11D48,stroke-width:1.8px,color:#881337
     classDef out fill:#DCFCE7,stroke:#16A34A,stroke-width:1.8px,color:#14532D
 
-    subgraph S_DATA["datasets/  (2.02M+ Local Arrow)"]
+    subgraph S_DATA["datasets/  (4.57M Pure-NLP Arrow + 32k BPE)"]
         direction TB
-        D1["OPUS-100 DE→EN · 1.0M (35%)"]:::data
-        D2["OPUS-100 FR→EN · 1.0M (25%)"]:::data
-        D3["SAMSum Summary · 14.7K (20%)"]:::data
-        D4["GSM8K Math CoT · 7.5K (20%)"]:::data
+        D1["OPUS-100 EN→UR · 754K (20%)"]:::data
+        D2["OPUS-100 EN→AR · 1.0M (20%)"]:::data
+        D3["OPUS-100 DE→EN · 1.0M (16%)"]:::data
+        D4["WikiText-103 Completion · 1.8M (15%)"]:::data
+        D5["SAMSum Summary · 14.7K (14%)"]:::data
+        D6["Auto-MLM (EN/UR/AR/DE) · (15%)"]:::data
     end
 
     subgraph S_RUN["FP16 Engine  ·  RTX 5000 16 GB"]
         direction TB
-        PRE["GPU Pre-Flight VRAM Check"]:::guard
-        AMP["FP16 Autocast (cache_enabled=False)\n+ Zero-Safe RMSNorm + GradScaler"]:::engine
+        PRE["GPU Pre-Flight VRAM Check\n+ 4-Lang BPE (&lt;mask&gt;=4)"]:::guard
+        AMP["FP16 Autocast (cache_enabled=False)\n+ Zero-Safe RMSNorm + Encoder MLM"]:::engine
         CB["Circuit Breaker\nLR Backoff & Rollback"]:::guard
         PRE ==> AMP
         AMP -.->|"on NaN/Inf"| CB
@@ -169,10 +172,10 @@ flowchart LR
         direction TB
         CK["Checkpoints (best / step / last_healthy)\nModel + AdamW + RNG + Tokens"]:::ckpt
         LOG["train.log + metrics.jsonl\n+ TensorBoard + samples_*.jsonl"]:::out
-        JPG["6 Live JPG Plots (↓/↑ arrows)\n+ eval-depths + InferenceEngine"]:::out
+        JPG["6 Live JPG Plots (RTL Urdu/Arabic)\n+ eval-depths + InferenceEngine"]:::out
     end
 
-    D1 & D2 & D3 & D4 ==> AMP
+    D1 & D2 & D3 & D4 & D5 & D6 ==> AMP
     AMP ==> CK
     CK -.->|"--resume auto"| AMP
     AMP ==> LOG ==> JPG
@@ -208,43 +211,50 @@ flowchart LR
 
 | Config | Physical Params | Effective Params (`T=6,6`) | Effective Layers (Enc/Dec) | Batch x (Src+Tgt) | Peak VRAM (GiB `↓`) | Headroom vs Free (`↑`) | Throughput (tok/s `↑`) |
 |---|---:|---:|---:|---:|---:|---:|---:|
+| [`configs/multitask_16gb.yaml`](configs/multitask_16gb.yaml) *(6-Task Pure NLP + MLM)* | 50.6M | 129.3M | 14 / 14 | 32 x (128+128) | **8.83** | 6.09 GiB | 9,617 *(profile)* / 2,000–6,200 *(live w/ plots)* |
 | [`configs/base_16gb_wmt14.yaml`](configs/base_16gb_wmt14.yaml) | 50.6M | 129.3M | 14 / 14 | 32 x (192+192) | **12.79** | 2.13 GiB | 10,433 |
 | [`configs/large_16gb_opus100.yaml`](configs/large_16gb_opus100.yaml) | 96.8M | 262.1M | 14 / 14 | 16 x (192+192) | **7.03** | 7.89 GiB | 7,877 |
-| [`configs/opus100_de_en_16gb.yaml`](configs/opus100_de_en_16gb.yaml) | 50.6M | 129.3M | 14 / 14 | 32 x (128+128) | **9.93** | 4.99 GiB | 2,543 *(real data w/ plots)* |
 
-*Note: `opus100_de_en_16gb` includes live CPU tokenization, validation, and atomic 180-DPI `.jpg` rendering every 10 steps; steady-state compute throughput on the same model without plotting is ~10,400 tok/s.*
+### 2. Pure-NLP 6-Task Simultaneous Training (Zero Math, Auto-Enabled MLM)
 
-### 2. OPUS-100 (`de-en`, 1M Train Pairs) Resumable Training Progression
+Trained from scratch on **4.57M local pure-NLP rows** using a custom **`32,128`-vocab multilingual ByteLevel BPE tokenizer** (`datasets/nlp_bpe_32k.json`: `unks=0, roundtrip_ok=True` across **English, Urdu, Arabic, and German**, plus `<mask>=4`) with parallel-corpus quality filters:
+- **EN → UR** (`Helsinki-NLP/opus-100 en-ur`, 754K train, 20% weight, `92.3%` val filter pass)
+- **EN → AR** (`Helsinki-NLP/opus-100 ar-en`, 1.0M train, 20% weight, `98.8%` val filter pass)
+- **DE → EN** (`Helsinki-NLP/opus-100 de-en`, 1.0M train, 16% weight, `92.0%` val filter pass)
+- **WikiText-103 Text Completion** (`Salesforce/wikitext`, 1.8M raw rows, 15% weight, punctuation-cleaned 44-word contiguous window)
+- **SAMSum Dialogue Summarization** (`knkarthick/samsum`, 14.7K train, 14% weight, `100.0%` val pass)
+- **Multilingual Masked Language Modeling** (auto-enabled via `mlm.enabled: true` in YAML, 15% weight, BERT 80/10/10 masking across EN/UR/AR/DE + masked-only FP32 encoder MLM loss `enc_w=0.25`)
 
-Trained from scratch on local Arrow splits (`datasets/opus100_de_en`: `1,000,000` train / `2,000` val / `2,000` test), **Stage 1 (`steps 1 -> 150`)** then seamlessly resumed via **`--resume auto` (`steps 150 -> 200`, `12,800` samples seen)**:
+| Step | Samples | Tokens Seen (`↑`) | Train CE (`↓`) | Val Loss (`↓`) | Val PPL (`↓`) | Val Tok Acc (`↑`) | Val MLM Acc (`↑`) | BLEU-4 (`↑`) | ROUGE-L (`↑`) | FP16 Overflows (`↓`) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 32 | 0.003M | 10.4699 | — | — | — | — | — | — | **0** |
+| 250 | 8,000 | 0.547M | 7.0316 | 6.8630 | 956.26 | 11.29% | 15.08% | 0.18 | 7.12 | **0** |
+| 500 | 16,000 | 1.090M | 6.6456 | 6.4889 | 657.79 | 13.26% | 12.76% | 0.26 | 7.48 | **0** |
+| 750 | 24,000 | 1.630M | 6.5539 | 6.2964 | 542.61 | 14.47% | 15.09% | 0.23 | 10.49 | **0** |
+| 1,000 | 32,000 | 2.182M | 6.3110 | 6.1546 | 470.86 | 15.87% | 16.55% | 0.39 | 7.88 | **0** |
+| 1,250 | 40,000 | 2.718M | 5.9542 | 6.0943 | 443.31 | 15.96% | 15.38% | 0.18 | 6.87 | **0** |
+| 1,500 | 48,000 | 3.269M | 6.0933 | 5.9922 | 400.31 | 16.37% | 19.14% | 0.25 | **11.00** | **0** |
+| **1,750 (`best.pt`)** | **56,000** | **3.814M** | 6.2731 | **5.8814** | **358.31** | **17.81%** | **19.94%** | **1.07** | 10.26 | **0** |
 
-| Step | Stage | Train Loss (`↓`) | Val Loss (`↓`) | Val PPL (`↓`) | Val Tok Acc % (`↑`) | Val ROUGE-L (`↑`) | Val BLEU-4 (`↑`) | FP16 Overflows (`↓`) | Peak VRAM GiB (`↓`) |
-|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | Stage 1 | 10.4826 | — | — | — | — | — | **0** | 5.85 |
-| 50 | Stage 1 | 8.6887 | 8.9774 | 7,921.7 | 9.10% | 0.00 | 0.00 | **0** | 9.72 |
-| 100 | Stage 1 | 7.4666 | 7.7249 | 2,264.1 | 13.80% | 1.19 | 0.01 | **0** | 9.72 |
-| 150 | Stage 1 End | 6.3880 | 6.7304 | 837.5 | 15.80% | 4.90 | **0.19** | **0** | 9.88 |
-| 200 | **Resumed (`--resume auto`)** | **6.1055** | **6.4608** | **639.6** | **16.90%** | **5.08** | 0.14 | **0** | 9.93 |
+*GradScaler remained locked at `16,384` across all 1,750 steps with **0 NaN losses and 0 gradient overflows**. Peak allocated VRAM held steady at **8.83 GiB** (`max |activation| ≈ 19–21`, >3,000× below FP16 max `65,504`). The saved checkpoint is fully resumable toward step `3,500` via `--resume auto`.*
 
-*GradScaler remained locked at `16,384` across all 200 steps with **0 NaN losses and 0 gradient overflows**. Resumed Stage 2 logged **0.131M tokens** (`131,363` non-pad tokens across steps `151 -> 200`, cumulative token tracking active for all subsequent checkpoints).*
-
-### 3. Loop-Depth Sweep & Asymmetric Encoder/Decoder Ablation (`step 200`, `16,889` Eval Tokens/Config)
+### 3. Loop-Depth Sweep & Asymmetric Encoder/Decoder Ablation (`step 1750`, `26,557` Eval Tokens/Config)
 
 | `(Enc, Dec)` Loops | Effective Layers | Effective Params | Val Loss (`↓`) | Val PPL (`↓`) | Tok Acc % (`↑`) | Enc Delta (`↓`) | Dec Delta (`↓`) | Latency ms (`↓`) | Throughput tok/s (`↑`) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `(1, 1)` | 4 + 4L | 50.6M | 6.4599 | 639.0 | **17.11%** | 0.0445 | 0.0703 | 99.2 | 14,183 |
-| `(2, 2)` | 6 + 6L | 66.4M | 6.4581 | 637.8 | 16.85% | 0.0330 | 0.0397 | **81.1** | **17,351** |
-| `(4, 4)` | 10 + 10L | 97.8M | 6.4586 | 638.1 | 16.96% | 0.0235 | 0.0233 | 133.0 | 10,583 |
-| `(6, 6)` | 14 + 14L | 129.3M | 6.4608 | 639.6 | 16.90% | 0.0194 | 0.0178 | 173.8 | 8,097 |
-| `(8, 8)` | 18 + 18L | 160.8M | 6.4638 | 641.5 | 16.89% | 0.0172 | 0.0151 | 222.7 | 6,320 |
-| `(12, 12)` | 26 + 26L | 223.8M | 6.4708 | 646.0 | 16.83% | 0.0150 | 0.0125 | 318.4 | 4,420 |
-| `(16, 16)` | 34 + 34L | 286.7M | 6.4785 | 651.0 | 16.74% | **0.0140** | **0.0114** | 417.3 | 3,373 |
-| **`(6, 2)`** *(asym)* | 14 + 6L | 93.6M | **6.4534** | **634.8** | 17.04% | 0.0194 | 0.0397 | 124.6 | 11,299 |
-| `(2, 6)` *(asym)* | 6 + 14L | 102.0M | 6.4666 | 643.3 | 16.90% | 0.0330 | 0.0178 | 146.6 | 9,600 |
-| `(12, 6)` *(asym)* | 26 + 14L | 170.2M | 6.4583 | 638.0 | 16.94% | 0.0150 | 0.0177 | 240.7 | 5,846 |
-| `(6, 12)` *(asym)* | 14 + 26L | 182.8M | 6.4747 | 648.5 | 16.89% | 0.0194 | 0.0126 | 277.1 | 5,079 |
+| `(1, 1)` | 4 + 4L | 50.6M | 5.8970 | 364.0 | 17.86% | 0.0088 | 0.0951 | **252.7** | **8,758** |
+| `(2, 2)` | 6 + 6L | 66.4M | 5.8936 | 362.7 | 17.84% | 0.0074 | 0.0495 | 304.1 | 7,279 |
+| `(4, 4)` | 10 + 10L | 97.8M | 5.8921 | 362.2 | **17.97%** | 0.0064 | 0.0243 | 472.9 | 4,680 |
+| **`(6, 6)`** *(best sym)* | 14 + 14L | 129.3M | **5.8920** | **362.1** | 17.92% | **0.0064** | 0.0181 | 650.2 | 3,404 |
+| `(8, 8)` | 18 + 18L | 160.8M | 5.8934 | 362.6 | 17.87% | 0.0068 | 0.0172 | 805.4 | 2,748 |
+| `(12, 12)` | 26 + 26L | 223.8M | 5.8997 | 364.9 | 17.75% | 0.0077 | 0.0146 | 1,139.4 | 1,942 |
+| `(16, 16)` | 34 + 34L | 286.7M | 5.9090 | 368.3 | 17.68% | 0.0088 | **0.0141** | 1,475.1 | 1,500 |
+| **`(2, 6)`** *(best overall)* | 6 + 14L | 102.0M | **5.8912** | **361.8** | 17.95% | 0.0074 | 0.0181 | 487.6 | 4,539 |
+| `(6, 2)` *(asym)* | 14 + 6L | 93.6M | 5.8945 | 363.0 | 17.78% | 0.0064 | 0.0495 | 451.5 | 4,902 |
+| `(12, 6)` *(asym)* | 26 + 14L | 170.2M | 5.8935 | 362.7 | 17.93% | 0.0077 | 0.0181 | 862.9 | 2,565 |
+| `(6, 12)` *(asym)* | 14 + 26L | 182.8M | 5.8984 | 364.5 | 17.75% | 0.0064 | 0.0146 | 915.0 | 2,419 |
 
-*Early-training insight (200 steps): spending extra recurrent depth in the **encoder** (`(6,2)` and `(12,6)`) consistently beats spending extra depth in the **decoder** (`(2,6)` and `(6,12)`), while relative update deltas contract smoothly across all 16 loops with zero divergence (`overthinking_gap = 0.020`).*
+*Key insight: smooth U-shaped depth scaling with **`T=(6,6)`** optimal among symmetric configs (`depth_gain = 0.0051` vs `T=1`) and **`T=(2,6)`** best overall (`5.8912`), while extrapolating to **68 effective layers (`T=16`)** incurs only a `+0.0170` overthinking gap with zero divergence.*
 
 ---
 
@@ -276,44 +286,42 @@ Trained from scratch on local Arrow splits (`datasets/opus100_de_en`: `1,000,000
 $env:PYTHONPATH = "c:\Users\Precision\Onus\GitHub\LoopedSeq2Seq\src"
 $PY = "C:\Users\Precision\anaconda3\envs\gpt2\python.exe"
 
-# 1. Run full test suite (28 tests, includes CUDA FP16 stress & VRAM budget checks)
+# 1. Run full test suite (35 tests, includes CUDA FP16 stress, MLM, Urdu/Arabic BPE & VRAM checks)
 & $PY -m pytest -v
 
-# 2. Download OPUS-100 DE-EN (1M pairs) locally into datasets/opus100_de_en/
-& $PY -m looped_seq2seq.cli download-dataset --config configs/opus100_de_en_16gb.yaml
+# 2. Download all 5 pure-NLP datasets into datasets/ and build the 32k 4-lang BPE tokenizer (<mask>=4)
+& $PY -m looped_seq2seq.cli download-dataset --config configs/multitask_16gb.yaml
 
 # 3. Profile live GPU VRAM & throughput before training
-& $PY -m looped_seq2seq.cli profile-vram --config configs/opus100_de_en_16gb.yaml
+& $PY -m looped_seq2seq.cli profile-vram --config configs/multitask_16gb.yaml
 
-# 4. Launch resumable training (auto-saves checkpoints, logs, samples, & live JPGs in outputs/)
-& $PY -m looped_seq2seq.cli train --config configs/opus100_de_en_16gb.yaml
+# 4. Launch resumable 6-task pure-NLP + auto-MLM training (logs, checkpoints & live JPGs in outputs/)
+& $PY -m looped_seq2seq.cli train --config configs/multitask_16gb.yaml --resume auto
 
-# 5. Resume training automatically from the latest checkpoint (restores RNG, tokens, scaler)
-& $PY -m looped_seq2seq.cli train --config configs/opus100_de_en_16gb.yaml --resume auto
-
-# 6. Sweep symmetric & asymmetric encoder/decoder loop depths -> 05_loop_depth_sweep.jpg
+# 5. Sweep symmetric & asymmetric encoder/decoder loop depths -> 05_loop_depth_sweep.jpg
 & $PY -m looped_seq2seq.cli eval-depths `
-  --config configs/opus100_de_en_16gb.yaml `
-  --checkpoint outputs/opus100_de_en/checkpoints/best.pt `
+  --config configs/multitask_16gb.yaml `
+  --checkpoint outputs/nlp_multitask/checkpoints/best.pt `
   --loops 1 2 4 6 8 12 16
 
-# 7. Run standalone inference (test-time depth extrapolation supported!)
+# 6. Run standalone inference (test-time depth extrapolation + repetition-free decoding)
 & $PY -m looped_seq2seq.cli generate `
-  --checkpoint outputs/opus100_de_en/checkpoints/best.pt `
-  --text "Guten Morgen, wie geht es dir?" `
+  --checkpoint outputs/nlp_multitask/checkpoints/best.pt `
+  --text "translate English to Urdu: The weather is very pleasant today." `
   --enc-loops 10 --dec-loops 10
 
-# 8. Re-render all 6 JPG charts on demand
-& $PY -m looped_seq2seq.cli plot-metrics --run-dir outputs/opus100_de_en
+# 7. Re-render all 6 JPG charts on demand (with joined RTL Urdu/Arabic shaping)
+& $PY -m looped_seq2seq.cli plot-metrics --run-dir outputs/nlp_multitask
 ```
 
 ### Local Directories (Gitignored)
-- `datasets/` — local downloaded HuggingFace Arrow datasets (`opus100_de_en/`) & cache (`.hf_cache/`).
-- `outputs/` — per-run logs (`train.log`, `inference.log`), `metrics.jsonl`, `depth_sweep.json`, `samples_*.jsonl`, TensorBoard (`tb/`), atomic `checkpoints/`, and live `plots/*.jpg`.
+- `datasets/` — local Arrow datasets (`opus100_en_ur/`, `opus100_ar_en/`, `opus100_de_en/`, `wikitext103/`, `samsum/`), `nlp_bpe_32k.json`, & `.hf_cache/`.
+- `outputs/` — per-run logs (`train.log`, `inference.log`), `metrics.jsonl`, `depth_sweep.json`, `samples_*.jsonl`, `tokenizer.json`, TensorBoard (`tb/`), atomic `checkpoints/`, and live `plots/*.jpg`.
 
 ### Included Configs
-- [`configs/opus100_de_en_16gb.yaml`](configs/opus100_de_en_16gb.yaml) — local 1M-pair German->English (recommended default)
-- [`configs/base_16gb_wmt14.yaml`](configs/base_16gb_wmt14.yaml) — streaming 4.5M-pair WMT14 DE-EN
+- [`configs/multitask_16gb.yaml`](configs/multitask_16gb.yaml) — **recommended default**: 6-task pure-NLP simultaneous training (EN→UR, EN→AR, DE→EN, WikiText completion, SAMSum summarization + YAML auto-enabled MLM)
+- [`configs/opus100_de_en_16gb.yaml`](configs/opus100_de_en_16gb.yaml) — local 1M-pair German→English
+- [`configs/base_16gb_wmt14.yaml`](configs/base_16gb_wmt14.yaml) — streaming 4.5M-pair WMT14 DE→EN
 - [`configs/base_16gb_c4_denoise.yaml`](configs/base_16gb_c4_denoise.yaml) — streaming C4 English T5-style span corruption
 - [`configs/large_16gb_opus100.yaml`](configs/large_16gb_opus100.yaml) — larger 96.8M physical / 262.1M effective parameter model
-- [`configs/smoke_reasoning.yaml`](configs/smoke_reasoning.yaml) — zero-network synthetic multi-step arithmetic reasoning benchmark
+- [`configs/smoke_reasoning.yaml`](configs/smoke_reasoning.yaml) — zero-network synthetic benchmark (unit tests only)
