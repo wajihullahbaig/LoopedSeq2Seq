@@ -122,6 +122,36 @@ def test_mlm_auxiliary_loss_and_repetition_free_generate() -> None:
     assert gen.shape[0] == 2 and gen.shape[1] >= 2
 
 
+def test_loop_lora_and_wsd_scheduler() -> None:
+    from looped_seq2seq.training.scheduler import WarmupCosineScheduler
+
+    cfg = _tiny_config()
+    cfg.use_loop_lora = True
+    cfg.loop_lora_rank = 8
+    cfg.loop_lora_max_steps = 6
+    model = LoopedSeq2SeqModel(cfg)
+    assert model.encoder.loop_lora is not None and model.decoder.loop_lora is not None
+    src = torch.randint(4, 60, (2, 8))
+    tgt = torch.randint(4, 60, (2, 6))
+    # Extrapolation past loop_lora_max_steps must clamp cleanly without error.
+    out = model(src_ids=src, tgt_ids=tgt, labels=tgt, enc_loops=8, dec_loops=8)
+    assert out.loss is not None and torch.isfinite(out.loss)
+    out.loss.backward()
+    assert model.encoder.loop_lora.B.grad is not None and torch.isfinite(model.encoder.loop_lora.B.grad).all()
+    assert model.decoder.loop_lora.B.grad is not None and torch.isfinite(model.decoder.loop_lora.B.grad).all()
+
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    sched = WarmupCosineScheduler(
+        opt, base_lr=1e-3, warmup_steps=10, total_steps=100, min_lr_ratio=0.1,
+        schedule_type="wsd", wsd_decay_ratio=0.2,
+    )
+    assert sched.compute_lr(10) == pytest.approx(1e-3, rel=1e-5)
+    assert sched.compute_lr(50) == pytest.approx(1e-3, rel=1e-5)
+    assert sched.compute_lr(79) == pytest.approx(1e-3, rel=1e-5)
+    assert sched.compute_lr(90) < 1e-3
+    assert sched.compute_lr(100) == pytest.approx(1e-4, rel=1e-5)
+
+
 def test_gradient_checkpointing_parity() -> None:
     torch.manual_seed(7)
     cfg_no = _tiny_config(grad_ckpt=False, bptt_steps=3)

@@ -19,6 +19,7 @@ from looped_seq2seq.model.recurrence import (
     InfiLoopResidual,
     InputInjectionAdapter,
     RecurrentDepthModulator,
+    StepLoRAAdapter,
     compute_contraction_loss,
 )
 from looped_seq2seq.model.rope import RotaryEmbedding
@@ -133,6 +134,16 @@ class LoopedTransformerDecoder(nn.Module):
             if config.use_cross_memory_router
             else None
         )
+        self.loop_lora = (
+            StepLoRAAdapter(
+                d_model=config.d_model,
+                rank=config.loop_lora_rank,
+                max_steps=config.loop_lora_max_steps,
+                eps=config.rms_norm_eps,
+            )
+            if config.use_loop_lora
+            else None
+        )
 
     def _run_core_blocks(
         self,
@@ -183,6 +194,8 @@ class LoopedTransformerDecoder(nn.Module):
         if self.depth_modulator is not None:
             h = self.depth_modulator(h, step_idx)
         h = self._run_core_blocks(h, memory, tgt_mask, src_mask, core_enc_kv)
+        if self.loop_lora is not None:
+            h = self.loop_lora(h, step_idx)
         delta = soft_l2_update_clip(h - state, self.loop_cfg.update_clip_norm)
         next_state = state + delta
         if tgt_mask is not None:
@@ -210,6 +223,8 @@ class LoopedTransformerDecoder(nn.Module):
         if self.depth_modulator is not None:
             h = self.depth_modulator(h, step_idx)
         h = self._run_core_blocks(h, memory, tgt_mask, src_mask, core_enc_kv)
+        if self.loop_lora is not None:
+            h = self.loop_lora(h, step_idx)
         delta = soft_l2_update_clip(h - state, self.loop_cfg.update_clip_norm)
         proposal = state + delta
         next_state, next_denom, mean_gamma = self.infiloop.step(state, denom, proposal)

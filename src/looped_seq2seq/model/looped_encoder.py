@@ -18,6 +18,7 @@ from looped_seq2seq.model.recurrence import (
     InfiLoopResidual,
     InputInjectionAdapter,
     RecurrentDepthModulator,
+    StepLoRAAdapter,
     compute_contraction_loss,
     compute_exit_distribution,
     ouro_kl_to_uniform,
@@ -130,6 +131,16 @@ class LoopedTransformerEncoder(nn.Module):
             if self.loop_cfg.use_exit_gate
             else None
         )
+        self.loop_lora = (
+            StepLoRAAdapter(
+                d_model=config.d_model,
+                rank=config.loop_lora_rank,
+                max_steps=config.loop_lora_max_steps,
+                eps=config.rms_norm_eps,
+            )
+            if config.use_loop_lora
+            else None
+        )
 
     def _core_step_carry(
         self,
@@ -143,6 +154,8 @@ class LoopedTransformerEncoder(nn.Module):
             h = self.depth_modulator(h, step_idx)
         for block in self.core:
             h = block(h, rope=self.rope, mask=mask)
+        if self.loop_lora is not None:
+            h = self.loop_lora(h, step_idx)
         delta = soft_l2_update_clip(h - state, self.loop_cfg.update_clip_norm)
         next_state = state + delta
         if mask is not None:
@@ -163,6 +176,8 @@ class LoopedTransformerEncoder(nn.Module):
             h = self.depth_modulator(h, step_idx)
         for block in self.core:
             h = block(h, rope=self.rope, mask=mask)
+        if self.loop_lora is not None:
+            h = self.loop_lora(h, step_idx)
         delta = soft_l2_update_clip(h - state, self.loop_cfg.update_clip_norm)
         proposal = state + delta
         next_state, next_denom, mean_gamma = self.infiloop.step(state, denom, proposal)

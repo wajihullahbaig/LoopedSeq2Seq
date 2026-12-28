@@ -272,3 +272,38 @@ def compute_contraction_loss(
             for i in range(1, len(rms_norms))
         ]
         return torch.stack(terms).mean()
+
+
+class StepLoRAAdapter(nn.Module):
+    """Novelty 3: Zero-initialized per-loop low-rank adapter (LoRA-on-Loops).
+
+    Breaks strict weight-tying rigidity across recurrent steps ``t`` with tiny
+    parameter/VRAM overhead: each step ``t`` learns a specialized low-rank delta
+    ``(RMSNorm(h) @ A_t) @ B_t`` initialized to exact identity (``B_t = 0``).
+    Clamps ``step_idx`` to ``max_steps - 1`` so test-time extrapolation works cleanly.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        rank: int = 16,
+        max_steps: int = 16,
+        eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.rank = int(rank)
+        self.max_steps = int(max_steps)
+        self.norm = RMSNorm(d_model, eps=eps)
+        self.A = nn.Parameter(torch.empty(self.max_steps, self.d_model, self.rank))
+        self.B = nn.Parameter(torch.zeros(self.max_steps, self.rank, self.d_model))
+        nn.init.normal_(self.A, mean=0.0, std=0.02)
+        self.scale = 1.0 / math.sqrt(float(self.rank))
+
+    def forward(self, h: Tensor, step_idx: int) -> Tensor:
+        idx = max(0, min(int(step_idx), self.max_steps - 1))
+        normed = self.norm(h)
+        a_mat = self.A[idx].to(dtype=normed.dtype)
+        b_mat = self.B[idx].to(dtype=normed.dtype)
+        delta = (normed @ a_mat) @ b_mat
+        return h + delta * self.scale

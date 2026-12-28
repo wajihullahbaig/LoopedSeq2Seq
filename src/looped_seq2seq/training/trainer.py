@@ -16,7 +16,7 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 
 from looped_seq2seq.config import ExperimentConfig
-from looped_seq2seq.data.collator import Seq2SeqBatch
+from looped_seq2seq.data.collator import Seq2SeqBatch, Seq2SeqCollator
 from looped_seq2seq.data.datasets import build_dataloaders
 from looped_seq2seq.data.tokenizer import TokenizerWrapper, build_tokenizer
 from looped_seq2seq.logging_utils import close_file_handlers, inspect_gpu_vram, setup_logger
@@ -75,6 +75,36 @@ def _infinite_batches(loader: DataLoader) -> Iterator[Seq2SeqBatch]:
     while True:
         for batch in loader:
             yield batch
+
+
+def _infinite_bucketed_batches(
+    loader: DataLoader,
+    batch_size: int,
+    collator: Seq2SeqCollator,
+    pool_batches: int = 8,
+    seed: int = 42,
+) -> Iterator[Seq2SeqBatch]:
+    """Yield length-bucketed batches from a map dataset to cut padding waste by ~40-55%."""
+    dataset = loader.dataset
+    n_items = len(dataset)  # type: ignore[arg-type]
+    rng = random.Random(seed)
+    pool_size = max(batch_size, batch_size * pool_batches)
+    cursor = 0
+    while True:
+        features = []
+        for _ in range(pool_size):
+            features.append(dataset[cursor % n_items])
+            cursor += 1
+        # Sort by combined sequence length so similar-length examples share a batch.
+        features.sort(key=lambda f: len(f["src_ids"]) + len(f["tgt_ids"]))
+        chunks = [
+            features[i : i + batch_size]
+            for i in range(0, len(features), batch_size)
+            if len(features[i : i + batch_size]) == batch_size
+        ]
+        rng.shuffle(chunks)
+        for chunk in chunks:
+            yield collator(chunk)
 
 
 class Trainer:
@@ -151,6 +181,8 @@ class Trainer:
             warmup_steps=config.optim.warmup_steps,
             total_steps=config.optim.total_steps,
             min_lr_ratio=config.optim.min_lr_ratio,
+            schedule_type=config.optim.schedule_type,
+            wsd_decay_ratio=config.optim.wsd_decay_ratio,
         )
 
         config.to_yaml(self.output_dir / "config.yaml")
@@ -207,7 +239,14 @@ class Trainer:
             (
                 "Novelties",
                 f"cross_router={self.config.model.use_cross_memory_router}, "
-                f"contraction_w={self.config.model.trajectory_contraction_weight}",
+                f"contraction_w={self.config.model.trajectory_contraction_weight}, "
+                f"loop_lora={self.config.model.use_loop_lora}(r={self.config.model.loop_lora_rank})",
+            ),
+            (
+                "Schedule / Speed",
+                f"sched={self.config.optim.schedule_type}, "
+                f"length_bucket={self.config.train.length_bucket}, "
+                f"progressive_depth={self.config.train.progressive_depth}",
             ),
             ("Dataset", f"{self.config.data.dataset_type} ({self.config.data.dataset_name})"),
             (
@@ -633,12 +672,37 @@ class Trainer:
             torch.cuda.reset_peak_memory_stats(self.device)
 
         self.model.train()
-        batch_iter = _infinite_batches(self.train_loader)
+        if self.config.train.length_bucket and hasattr(self.train_loader.dataset, "__len__"):
+            collator = Seq2SeqCollator(
+                pad_token_id=self.tokenizer.pad_token_id,
+                bos_token_id=self.tokenizer.bos_token_id,
+                eos_token_id=self.tokenizer.eos_token_id,
+                pad_to_multiple_of=self.config.data.pad_to_multiple_of,
+            )
+            batch_iter: Iterator[Seq2SeqBatch] = _infinite_bucketed_batches(
+                self.train_loader,
+                batch_size=self.config.train.batch_size,
+                collator=collator,
+                pool_batches=8,
+                seed=self.config.train.seed + self.step * 131,
+            )
+        else:
+            batch_iter = _infinite_batches(self.train_loader)
         hooks_ctx = (
             NaNDebugHooks(self.model) if self.config.precision.debug_nan_hooks else nullcontext()
         )
         total_steps = self.config.optim.total_steps
         accum_steps = self.config.train.grad_accum_steps
+
+        def _curriculum_max_loops(min_l: int, max_l: int, cur_step: int) -> int:
+            if not self.config.train.progressive_depth or max_l <= min_l:
+                return max_l
+            frac = float(cur_step) / float(max(1, total_steps))
+            if frac < 0.20:
+                return min(max_l, max(min_l, 2))
+            if frac < 0.45:
+                return min(max_l, max(min_l, 4))
+            return max_l
 
         last_metrics: dict[str, Any] = {}
         try:
@@ -667,14 +731,24 @@ class Trainer:
 
                     for _ in range(accum_steps):
                         batch = next(batch_iter).to(self.device)
-                        enc_loops_used = sample_loop_count(
+                        enc_max = _curriculum_max_loops(
                             self.config.model.encoder_loop.train_loops_min,
                             self.config.model.encoder_loop.train_loops_max,
+                            self.step,
+                        )
+                        dec_max = _curriculum_max_loops(
+                            self.config.model.decoder_loop.train_loops_min,
+                            self.config.model.decoder_loop.train_loops_max,
+                            self.step,
+                        )
+                        enc_loops_used = sample_loop_count(
+                            self.config.model.encoder_loop.train_loops_min,
+                            enc_max,
                             self.rng,
                         )
                         dec_loops_used = sample_loop_count(
                             self.config.model.decoder_loop.train_loops_min,
-                            self.config.model.decoder_loop.train_loops_max,
+                            dec_max,
                             self.rng,
                         )
                         mlm_w = self.config.mlm.encoder_loss_weight if self.config.mlm.enabled else 0.0

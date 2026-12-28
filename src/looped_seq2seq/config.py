@@ -84,6 +84,9 @@ class ModelConfig:
     use_cross_memory_router: bool = True
     trajectory_contraction_weight: float = 0.01
     trajectory_contraction_alpha: float = 0.95
+    use_loop_lora: bool = False
+    loop_lora_rank: int = 16
+    loop_lora_max_steps: int = 16
     encoder_loop: LoopConfig = field(default_factory=LoopConfig)
     decoder_loop: LoopConfig = field(default_factory=LoopConfig)
 
@@ -109,6 +112,8 @@ class ModelConfig:
             raise ValueError("model.trajectory_contraction_weight must be >= 0.0")
         if self.trajectory_contraction_alpha <= 0.0:
             raise ValueError("model.trajectory_contraction_alpha must be > 0.0")
+        if self.loop_lora_rank < 1 or self.loop_lora_max_steps < 1:
+            raise ValueError("model.loop_lora_rank and model.loop_lora_max_steps must be >= 1")
         self.encoder_loop.validate("model.encoder_loop")
         self.decoder_loop.validate("model.decoder_loop")
 
@@ -161,6 +166,7 @@ class DataSourceSpec:
     task_prefix: str = ""
     task_mode: Literal["pair", "text_completion"] = "pair"
     weight: float = 1.0
+    exclude_religious_ur: bool = False
 
     def validate(self) -> None:
         if not self.name or not self.dataset_name:
@@ -242,6 +248,8 @@ class OptimConfig:
     warmup_steps: int = 1000
     total_steps: int = 50000
     label_smoothing: float = 0.05
+    schedule_type: Literal["cosine", "wsd"] = "cosine"
+    wsd_decay_ratio: float = 0.25
 
     def validate(self) -> None:
         if self.lr <= 0.0:
@@ -256,6 +264,10 @@ class OptimConfig:
             raise ValueError("optim.total_steps must be >= 1")
         if not (0.0 <= self.label_smoothing < 1.0):
             raise ValueError("optim.label_smoothing must be in [0, 1)")
+        if self.schedule_type not in ("cosine", "wsd"):
+            raise ValueError(f"optim.schedule_type invalid: {self.schedule_type}")
+        if not (0.0 < self.wsd_decay_ratio < 1.0):
+            raise ValueError(f"optim.wsd_decay_ratio must be in (0, 1), got {self.wsd_decay_ratio}")
 
 
 @dataclass
@@ -282,6 +294,8 @@ class TrainConfig:
     sample_log_every: int = 40
     num_logged_train_samples: int = 3
     num_logged_eval_samples: int = 5
+    length_bucket: bool = False
+    progressive_depth: bool = False
 
     def validate(self) -> None:
         if self.batch_size < 1:

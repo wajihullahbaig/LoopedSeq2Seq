@@ -273,7 +273,17 @@ def download_all_datasets(
     return paths
 
 
-def _extract_seq2seq_pair(row: dict[str, Any], data_cfg: DataConfig) -> Optional[tuple[str, str]]:
+_RELIGIOUS_UR_EN_RE = re.compile(
+    r"\b(allah|pharaoh|quran|qur'an|moses|jinn|paradise|hellfire|chastisement|believers|prodigals|messenger|apostle|verse|surah|sura|muhammad\s*\(?saw\)?|lord!|our lord|o prophet|resurrection|recompense|polytheists|unbelievers|disbelieved|righteous|hypocrites)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_seq2seq_pair(
+    row: dict[str, Any],
+    data_cfg: DataConfig,
+    exclude_religious_ur: bool = False,
+) -> Optional[tuple[str, str]]:
     nested_key = data_cfg.nested_translation_key
     src_obj = row.get(nested_key) if nested_key and isinstance(row.get(nested_key), dict) else row
     src_text = src_obj.get(data_cfg.src_field)
@@ -308,6 +318,9 @@ def _extract_seq2seq_pair(row: dict[str, Any], data_cfg: DataConfig) -> Optional
             return None
     if data_cfg.src_field in ("ur", "ar"):
         if sum(1 for c in src_text if "\u0600" <= c <= "\u06ff") < 2:
+            return None
+    if exclude_religious_ur and data_cfg.tgt_field == "ur":
+        if _RELIGIOUS_UR_EN_RE.search(src_text):
             return None
     return src_text, tgt_text
 
@@ -458,6 +471,7 @@ class HFSeq2SeqMapDataset(Dataset):
         tokenizer: TokenizerWrapper,
         task_prefix: str = "",
         task_name: str = "",
+        exclude_religious_ur: bool = False,
     ) -> None:
         super().__init__()
         self.hf_split = hf_split
@@ -465,6 +479,7 @@ class HFSeq2SeqMapDataset(Dataset):
         self.tokenizer = tokenizer
         self.task_prefix = task_prefix
         self.task_name = task_name
+        self.exclude_religious_ur = bool(exclude_religious_ur)
 
     def __len__(self) -> int:
         return len(self.hf_split)
@@ -478,7 +493,9 @@ class HFSeq2SeqMapDataset(Dataset):
             if self.data_cfg.task_mode == "text_completion":
                 pair = _extract_text_completion_pair(row, self.data_cfg, cand_idx)
             else:
-                pair = _extract_seq2seq_pair(row, self.data_cfg)
+                pair = _extract_seq2seq_pair(
+                    row, self.data_cfg, exclude_religious_ur=self.exclude_religious_ur
+                )
             if pair is not None:
                 break
         if pair is None:
@@ -808,6 +825,7 @@ def build_dataloaders(
                 tokenizer=tokenizer,
                 task_prefix=spec.task_prefix,
                 task_name=spec.name,
+                exclude_religious_ur=spec.exclude_religious_ur,
             )
             va_ds = HFSeq2SeqMapDataset(
                 ds_dict[spec.val_split],
