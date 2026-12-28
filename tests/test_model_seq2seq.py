@@ -1,0 +1,159 @@
+"""Tests for the dual-looped Encoder-Decoder Transformer model."""
+
+from __future__ import annotations
+
+import copy
+
+import pytest
+import torch
+
+from looped_seq2seq.config import LoopConfig, ModelConfig
+from looped_seq2seq.model.seq2seq import LoopedSeq2SeqModel
+
+
+def _tiny_config(
+    residual_mode: str = "infiloop",
+    use_router: bool = True,
+    grad_ckpt: bool = False,
+    bptt_steps: int = 3,
+    use_exit_gate: bool = True,
+) -> ModelConfig:
+    enc = LoopConfig(
+        num_core_layers=1,
+        num_prelude_layers=1,
+        num_coda_layers=1,
+        train_loops_min=2,
+        train_loops_max=4,
+        eval_loops=4,
+        bptt_steps=bptt_steps,
+        residual_mode=residual_mode,  # type: ignore[arg-type]
+        use_exit_gate=False,
+        exit_kl_weight=0.0,
+        gradient_checkpointing=grad_ckpt,
+    )
+    dec = LoopConfig(
+        num_core_layers=1,
+        num_prelude_layers=1,
+        num_coda_layers=1,
+        train_loops_min=2,
+        train_loops_max=4,
+        eval_loops=4,
+        bptt_steps=bptt_steps,
+        residual_mode=residual_mode,  # type: ignore[arg-type]
+        use_exit_gate=use_exit_gate,
+        exit_kl_weight=0.05 if use_exit_gate else 0.0,
+        gradient_checkpointing=grad_ckpt,
+    )
+    return ModelConfig(
+        vocab_size=64,
+        pad_token_id=0,
+        bos_token_id=1,
+        eos_token_id=2,
+        d_model=64,
+        n_heads=4,
+        d_ff=128,
+        dropout=0.0,
+        max_seq_len=64,
+        use_cross_memory_router=use_router,
+        trajectory_contraction_weight=0.01,
+        encoder_loop=enc,
+        decoder_loop=dec,
+    )
+
+
+@pytest.mark.parametrize("residual_mode", ["infiloop", "carry_last"])
+@pytest.mark.parametrize("use_router", [True, False])
+def test_dual_looped_forward_backward_shapes(residual_mode: str, use_router: bool) -> None:
+    cfg = _tiny_config(residual_mode=residual_mode, use_router=use_router)
+    model = LoopedSeq2SeqModel(cfg)
+    src = torch.randint(4, 60, (2, 8))
+    tgt = torch.randint(4, 60, (2, 6))
+    labels = tgt.clone()
+    out = model(src_ids=src, tgt_ids=tgt, labels=labels, enc_loops=4, dec_loops=4)
+    assert out.logits.shape == (2, 6, 64)
+    assert out.loss is not None and torch.isfinite(out.loss)
+    assert out.contraction_loss is not None and torch.isfinite(out.contraction_loss)
+    if use_router:
+        assert out.cross_router_weights is not None
+        assert len(out.cross_router_weights) == 3
+        assert sum(out.cross_router_weights) == pytest.approx(1.0, abs=1e-4)
+    else:
+        assert out.cross_router_weights is None
+    out.loss.backward()
+    for name, p in model.named_parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all(), f"Non-finite grad in {name}"
+
+
+def test_gradient_checkpointing_parity() -> None:
+    torch.manual_seed(7)
+    cfg_no = _tiny_config(grad_ckpt=False, bptt_steps=3)
+    cfg_yes = copy.deepcopy(cfg_no)
+    cfg_yes.encoder_loop.gradient_checkpointing = True
+    cfg_yes.decoder_loop.gradient_checkpointing = True
+
+    m_no = LoopedSeq2SeqModel(cfg_no)
+    m_yes = LoopedSeq2SeqModel(cfg_yes)
+    m_yes.load_state_dict(m_no.state_dict())
+
+    src = torch.randint(4, 60, (2, 8))
+    tgt = torch.randint(4, 60, (2, 8))
+    labels = tgt.clone()
+
+    o_no = m_no(src_ids=src, tgt_ids=tgt, labels=labels, enc_loops=4, dec_loops=4)
+    o_yes = m_yes(src_ids=src, tgt_ids=tgt, labels=labels, enc_loops=4, dec_loops=4)
+    assert o_no.loss is not None and o_yes.loss is not None
+    assert torch.allclose(o_no.loss, o_yes.loss, atol=1e-5)
+
+    o_no.loss.backward()
+    o_yes.loss.backward()
+    for (n1, p1), (_, p2) in zip(m_no.named_parameters(), m_yes.named_parameters()):
+        if p1.grad is None:
+            assert p2.grad is None
+        else:
+            assert p2.grad is not None
+            assert torch.allclose(p1.grad, p2.grad, atol=1e-4), f"Grad mismatch in {n1}"
+
+
+def test_truncated_bptt_limits_supervised_states() -> None:
+    cfg = _tiny_config(bptt_steps=2, use_exit_gate=True)
+    model = LoopedSeq2SeqModel(cfg)
+    model.train()
+    src = torch.randint(4, 60, (2, 8))
+    tgt = torch.randint(4, 60, (2, 8))
+    out = model(src_ids=src, tgt_ids=tgt, labels=tgt, enc_loops=6, dec_loops=6)
+    assert out.dec_output is not None
+    assert len(out.dec_output.loop_states) == 2
+    assert len(out.loss_by_loop) == 2
+    assert out.loss is not None
+    out.loss.backward()
+    assert model.encoder.core[0].self_attn.qkv_proj.weight.grad is not None
+
+
+def test_extrapolation_and_generate_eos_stopping() -> None:
+    cfg = _tiny_config()
+    model = LoopedSeq2SeqModel(cfg)
+    src = torch.randint(4, 60, (2, 8))
+    tgt = torch.randint(4, 60, (2, 8))
+    model.eval()
+    out = model(src_ids=src, tgt_ids=tgt, enc_loops=12, dec_loops=12)
+    assert out.enc_output is not None and out.enc_output.loops_executed == 12
+    assert out.dec_output is not None and out.dec_output.loops_executed == 12
+    assert torch.isfinite(out.logits).all()
+
+    gen = model.generate(src_ids=src, max_new_tokens=10, enc_loops=8, dec_loops=8)
+    assert gen.size(0) == 2
+    assert gen.size(1) <= 11
+    assert torch.all(gen[:, 0] == cfg.bos_token_id)
+
+    # Bias lm_head to emit EOS immediately -> verify early stop after 1 token.
+    with torch.no_grad():
+        if cfg.tie_embeddings:
+            # Disable tying temporarily just for this synthetic EOS test.
+            model.lm_head = torch.nn.Linear(cfg.d_model, cfg.vocab_size, bias=True)
+            torch.nn.init.zeros_(model.lm_head.weight)
+            model.lm_head.bias.fill_(-5.0)
+            model.lm_head.bias[cfg.eos_token_id] = 10.0
+    gen_eos = model.generate(src_ids=src, max_new_tokens=10, enc_loops=2, dec_loops=2)
+    assert gen_eos.size(1) == 2
+    assert torch.all(gen_eos[:, 1] == cfg.eos_token_id)

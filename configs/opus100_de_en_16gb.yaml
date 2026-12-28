@@ -1,0 +1,116 @@
+# Production resumable config: Dual-Looped Seq2Seq on local OPUS-100 DE-EN (1M pairs)
+# Dataset saved to datasets/opus100_de_en/ | Outputs & JPG plots saved to outputs/opus100_de_en/
+
+model:
+  vocab_size: 32128
+  pad_token_id: 0
+  bos_token_id: 32100
+  eos_token_id: 1
+  d_model: 512
+  n_heads: 8
+  d_ff: 1536
+  dropout: 0.05
+  max_seq_len: 512
+  rope_theta: 10000.0
+  use_qk_norm: true
+  tie_embeddings: true
+  logit_soft_cap: 30.0
+  rms_norm_eps: 1.0e-6
+  infiloop_init_beta: 0.85
+  use_cross_memory_router: true
+  trajectory_contraction_weight: 0.01
+  trajectory_contraction_alpha: 0.95
+  encoder_loop:
+    num_core_layers: 2
+    num_prelude_layers: 1
+    num_coda_layers: 1
+    train_loops_min: 2
+    train_loops_max: 6
+    eval_loops: 6
+    bptt_steps: 4
+    residual_mode: infiloop
+    use_input_injection: true
+    use_depth_modulator: true
+    update_clip_norm: 4.0
+    use_exit_gate: false
+    exit_kl_weight: 0.0
+    exit_threshold: 0.5
+    gradient_checkpointing: true
+  decoder_loop:
+    num_core_layers: 2
+    num_prelude_layers: 1
+    num_coda_layers: 1
+    train_loops_min: 2
+    train_loops_max: 6
+    eval_loops: 6
+    bptt_steps: 4
+    residual_mode: infiloop
+    use_input_injection: true
+    use_depth_modulator: true
+    update_clip_norm: 4.0
+    use_exit_gate: true
+    exit_kl_weight: 0.05
+    exit_threshold: 0.5
+    gradient_checkpointing: true
+
+precision:
+  dtype: fp16
+  init_scale: 16384.0
+  growth_factor: 2.0
+  backoff_factor: 0.5
+  growth_interval: 2000
+  min_scale: 1.0
+  max_grad_norm: 1.0
+  max_consecutive_skips: 10
+  lr_backoff_on_circuit_break: 0.5
+  debug_nan_hooks: false
+
+data:
+  dataset_type: hf_seq2seq
+  dataset_name: Helsinki-NLP/opus-100
+  dataset_config: de-en
+  train_split: train
+  val_split: validation
+  src_field: de
+  tgt_field: en
+  nested_translation_key: translation
+  streaming: false
+  cache_dir: datasets/.hf_cache
+  local_dir: datasets/opus100_de_en
+  shuffle_buffer: 10000
+  tokenizer_name: google/flan-t5-base
+  max_src_len: 128
+  max_tgt_len: 128
+  pad_to_multiple_of: 8
+  num_workers: 0
+
+optim:
+  lr: 3.0e-4
+  min_lr_ratio: 0.05
+  weight_decay: 0.01
+  betas: [0.9, 0.95]
+  eps: 1.0e-6
+  warmup_steps: 400
+  total_steps: 20000
+  label_smoothing: 0.05
+
+train:
+  output_dir: outputs/opus100_de_en
+  seed: 42
+  batch_size: 32
+  grad_accum_steps: 2
+  eval_every: 50
+  eval_batches: 12
+  eval_extra_loops: [2, 6, 10]
+  log_every: 10
+  save_every: 50
+  keep_last_checkpoints: 3
+  enable_tensorboard: true
+  enable_wandb: false
+  auto_plot_jpg: true
+  plot_every: 10
+  max_gen_tokens: 48
+  num_gen_samples: 12
+  sample_log_every: 25
+  num_logged_train_samples: 3
+  num_logged_eval_samples: 5

@@ -1,0 +1,107 @@
+# Fast zero-network smoke & latent-reasoning extrapolation benchmark in FP16 on CUDA
+
+model:
+  vocab_size: 64
+  pad_token_id: 0
+  bos_token_id: 1
+  eos_token_id: 2
+  d_model: 192
+  n_heads: 6
+  d_ff: 512
+  dropout: 0.05
+  max_seq_len: 128
+  rope_theta: 10000.0
+  use_qk_norm: true
+  tie_embeddings: true
+  logit_soft_cap: 30.0
+  rms_norm_eps: 1.0e-6
+  infiloop_init_beta: 0.85
+  use_cross_memory_router: true
+  trajectory_contraction_weight: 0.01
+  trajectory_contraction_alpha: 0.95
+  encoder_loop:
+    num_core_layers: 2
+    num_prelude_layers: 1
+    num_coda_layers: 1
+    train_loops_min: 2
+    train_loops_max: 5
+    eval_loops: 5
+    bptt_steps: 5
+    residual_mode: infiloop
+    use_input_injection: true
+    use_depth_modulator: true
+    update_clip_norm: 4.0
+    use_exit_gate: false
+    exit_kl_weight: 0.0
+    exit_threshold: 0.5
+    gradient_checkpointing: false
+  decoder_loop:
+    num_core_layers: 2
+    num_prelude_layers: 1
+    num_coda_layers: 1
+    train_loops_min: 2
+    train_loops_max: 5
+    eval_loops: 5
+    bptt_steps: 5
+    residual_mode: infiloop
+    use_input_injection: true
+    use_depth_modulator: true
+    update_clip_norm: 4.0
+    use_exit_gate: true
+    exit_kl_weight: 0.05
+    exit_threshold: 0.5
+    gradient_checkpointing: false
+
+precision:
+  dtype: fp16
+  init_scale: 8192.0
+  growth_factor: 2.0
+  backoff_factor: 0.5
+  growth_interval: 500
+  min_scale: 1.0
+  max_grad_norm: 1.0
+  max_consecutive_skips: 10
+  lr_backoff_on_circuit_break: 0.5
+  debug_nan_hooks: false
+
+data:
+  dataset_type: synthetic_reasoning
+  max_src_len: 64
+  max_tgt_len: 32
+  pad_to_multiple_of: 8
+  num_workers: 0
+  synthetic_train_size: 50000
+  synthetic_val_size: 512
+  synthetic_task: chain_arith
+  synthetic_steps: 5
+
+optim:
+  lr: 6.0e-4
+  min_lr_ratio: 0.1
+  weight_decay: 0.01
+  betas: [0.9, 0.95]
+  eps: 1.0e-6
+  warmup_steps: 30
+  total_steps: 300
+  label_smoothing: 0.0
+
+train:
+  output_dir: outputs/smoke_reasoning
+  seed: 42
+  batch_size: 64
+  grad_accum_steps: 1
+  eval_every: 40
+  eval_batches: 8
+  eval_extra_loops: [2, 5, 10]
+  log_every: 10
+  save_every: 100
+  keep_last_checkpoints: 2
+  enable_tensorboard: true
+  enable_wandb: false
+  auto_plot_jpg: true
+  plot_every: 10
+  max_gen_tokens: 16
+  num_gen_samples: 64
+  sample_log_every: 20
+  num_logged_train_samples: 3
+  num_logged_eval_samples: 5

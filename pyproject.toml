@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "looped-seq2seq"
+version = "0.1.0"
+description = "Dual-looped Encoder-Decoder Transformer with Huginn, Ouro, InfiLoop, RLD, and FP16 numerical stability."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.4",
+    "datasets",
+    "transformers",
+    "tokenizers",
+    "tensorboard",
+    "pyyaml",
+    "rich",
+    "tqdm",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+wandb = ["wandb"]
+
+[project.scripts]
+looped-seq2seq = "looped_seq2seq.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-ra"
