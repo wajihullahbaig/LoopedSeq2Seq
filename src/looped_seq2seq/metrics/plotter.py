@@ -763,9 +763,12 @@ def _truncate_wrap(
 _TASK_BADGES: tuple[tuple[str, str, str], ...] = (
     ("translate English to Urdu:", "EN→UR", "#059669"),
     ("translate English to Arabic:", "EN→AR", "#0D9488"),
+    ("translate Arabic to English:", "AR→EN", "#0891B2"),
     ("translate German to English:", "DE→EN", "#2563EB"),
+    ("translate French to English:", "FR→EN", "#0284C7"),
     ("complete text:", "COMPLETE", "#7C3AED"),
     ("summarize dialogue:", "SUMMARIZE", "#D97706"),
+    ("summarize news:", "NEWS SUM", "#EA580C"),
     ("fill masks:", "MLM", "#DC2626"),
 )
 
