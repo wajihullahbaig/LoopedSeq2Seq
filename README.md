@@ -201,7 +201,7 @@ flowchart LR
 | **RLD (Nov 2026, `arXiv:2611.37814`)** | Sinusoidal `RecurrentDepthModulator` (AdaLN-zero) and per-token FP32 `soft_l2_update_clip`. |
 
 ### Three Experimental Dual-Looped Seq2Seq Novelties (Toggleable via YAML)
-1. **Cross-Depth Memory Routing (`model.use_cross_memory_router`)** — Gives every decoder loop step `t` a learned FP32 softmax blend over the encoder's trajectory `(surface_memory, mid_memory, deep_memory)`. Under the progressive-depth curriculum in **V2-A**, the router held **~100% Surface** during shallow warm-up before shifting to deep features; once resumed and scaled in **V3 Mega**, it converged smoothly to **~78% Deep / ~11% Mid / ~11% Surface**!
+1. **Cross-Depth Memory Routing (`model.use_cross_memory_router`)** — Gives every decoder loop step `t` a learned FP32 softmax blend over the encoder's trajectory `(surface_memory, mid_memory, deep_memory)`. Under the progressive-depth curriculum in **V2-A**, the router held **~100% Surface** during shallow warm-up before shifting to deep features; in **V3 Mega (`10k`)** it reached **~78% Deep / ~11% Mid / ~11% Surface**, and by **V4 Mega (`20k`)** converged cleanly to **~86% Deep / ~7% Mid / ~7% Surface**!
 2. **Fixed-Point Contractive Trajectory Loss (`model.trajectory_contraction_weight`)** — Penalizes only *expanding* consecutive updates (`rms(Delta_t) > alpha * rms(Delta_{t-1})`) inside the active BPTT window, encouraging convergent latent trajectories without starving early recurrence.
 3. **Per-Step LoRA-on-Loops (`model.use_loop_lora`, `model.loop_lora_rank`)** — Zero-initialized, step-indexed low-rank adapters `StepLoRAAdapter` applied after each recurrent core step `t` (`< 0.5%` extra params, `< 0.02 GiB` VRAM). Breaks strict weight-tying rigidity so early loops parse syntax while late loops refine semantics — multiplying real loop-depth gain **10×** (`0.005 -> 0.053` nats vs `T=1`)!
 
@@ -218,63 +218,62 @@ flowchart LR
 
 > **Direction legend:** **`↓`** = lower is better | **`↑`** = higher is better
 
-### 1. 4-Stage Experiment Progression (Pure-NLP Tasks + Auto-MLM, Zero Math)
+### 1. 5-Stage Experiment Progression (Pure-NLP Tasks + Auto-MLM, Zero Math)
 
 | Experiment | Arch (Phys / Eff Params) | Eff. Layers (`T_eval`) | Suite | Innovations | Tokens (`↑`) | Val Loss (`↓`) | Val PPL (`↓`) | Tok Acc (`↑`) | MLM Acc (`↑`) | BLEU-4 (`↑`) | ROUGE-L (`↑`) | Depth Gain `T1→best` (`↑`) | Peak VRAM (`↓`) | FP16 Ovf / NaN (`↓`) |
 |---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **Baseline** ([`multitask_16gb.yaml`](configs/multitask_16gb.yaml)) | `d=512`, 2 core (50.6M / 129.3M) | 14+14 = 28L (`T=6`) | 6-task | Cosine, damped | 3.81M | 5.8814 | 358.31 | 17.81% | 19.94% | 1.07 | 10.26 | +0.0051 | 8.83 GiB | **0 / 0** (`16384`) |
 | **V2-A** ([`exp_v2_looplora_core52.yaml`](configs/exp_v2_looplora_core52.yaml)) | `d=512`, 4 core (66.9M / 224.3M) | 26+26 = 52L (`T=6`) | 6-task | LoopLoRA + WSD + ProgDepth + Bucket | 8.34M | 4.7358 | 113.95 | 31.61% | 21.20% | 4.92 | 19.62 | +0.0496 | **7.69 GiB** | **0 / 0** (`65536`) |
-| **V2-B** ([`exp_v2_looplora_d768.yaml`](configs/exp_v2_looplora_d768.yaml)) | `d=768`, 3 core (114.1M / 461.1M) | 26+26 = 52L (`T=8`) | 6-task | LoopLoRA + WSD + ProgDepth + Bucket | 8.34M | 4.8484 | 127.53 | 29.24% | 22.04% | 2.81 | 17.14 | **+0.0525** | 9.19 GiB | **0 / 0** (`65536`) |
-| **V3 Mega ★** ([`prod_v3_d768_mega.yaml`](configs/prod_v3_d768_mega.yaml)) | `d=768`, 3 core (114.1M / 362.0M) | 20+20 = 40L (`T=6`) | **8-task\*** | **Resumed V2-B + 5.94M Corpus + `B=48` + WSD** | **33.82M** | **3.7910** | **44.30** | **39.28%** | **22.34%** | **9.53** | **26.43** | +0.0419 | 13.01 GiB | 4 / **0** (`16384`) |
+| **V2-B** ([`exp_v2_looplora_d768.yaml`](configs/exp_v2_looplora_d768.yaml)) | `d=768`, 3 core (114.1M / 461.1M) | 26+26 = 52L (`T=8`) | 6-task | LoopLoRA + WSD + ProgDepth + Bucket | 8.34M | 4.8484 | 127.53 | 29.24% | 22.04% | 2.81 | 17.14 | +0.0525 | 9.19 GiB | **0 / 0** (`65536`) |
+| **V3 Mega (10k)** ([`prod_v3_d768_mega.yaml`](configs/prod_v3_d768_mega.yaml)) | `d=768`, 3 core (114.1M / 362.0M) | 20+20 = 40L (`T=6`) | 8-task\* | Resumed V2-B + 5.94M Corpus + `B=48` + WSD | 33.82M | 3.7910 | 44.30 | 39.28% | 22.34% | **9.53** | 26.43 | +0.0419 | 13.01 GiB | 4 / **0** (`16384`) |
+| **V4 Mega 20K ★** ([`prod_v4_d768_20k.yaml`](configs/prod_v4_d768_20k.yaml)) | `d=768`, 3 core (114.1M / 362.0M) | 20+20 = 40L (`T=6`) | **8-task\*** | **Resumed V3 + WSD `3.5e-4` (10k→20k)** | **76.38M** | **3.3915** | **29.71** | **44.24%** | **25.05%** | 9.36 *(pk 10.97)* | **27.17** *(pk 27.35)* | **+0.0670** | 13.04 GiB | 8 / **0** (`16384`) |
 
-> **\*Evaluation Split Transparency:** `Baseline`, `V2-A`, and `V2-B` share the exact same 6-task validation mixture (`26,557` eval tokens/config in depth sweeps). `V3 Mega` evaluates on the expanded **8-task pure-NLP mixture** (`55,651` eval tokens/config), which adds `FR→EN` (OPUS-100), `EN→AR` (News Commentary), and `CNN/DailyMail` news summarization.
+> **\*Evaluation Split Transparency:** `Baseline`, `V2-A`, and `V2-B` share the exact same 6-task validation mixture (`26,557` eval tokens/config in depth sweeps). `V3 Mega` and `V4 Mega 20K` evaluate on the expanded **8-task pure-NLP mixture** (`55,651` eval tokens/config), which adds `FR→EN` (OPUS-100), `EN→AR` (News Commentary), and `CNN/DailyMail` news summarization.
 > **Urdu Domain Note:** `Helsinki-NLP/opus-100 en-ur` contains a substantial share of scriptural/religious sentences. Even with train-only regex filtering (`exclude_religious_ur: true`), words like `"sky"` still skew some `EN→UR` generations toward religious phrasing.
 
-### 2. V3 Mega Resumed Training Trajectory (`step 4,000 → 10,000`, `415,808` samples, `33.82M` tokens, `13.01 GiB` peak VRAM)
+### 2. V4 Mega 20K Resumed Training Trajectory (`step 10,000 → 20,000`, `895,616` total samples, `76.38M` total tokens, `13.04 GiB` peak VRAM)
 
 | Step | Tokens (`↑`) | Val Loss (`↓`) | Val PPL (`↓`) | Tok Acc (`↑`) | MLM Acc (`↑`) | BLEU-4 (`↑`) | ROUGE-L (`↑`) |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 4,500 | 10.46M | 4.9814 | 145.68 | 25.45% | 17.84% | 2.40 | 12.65 |
-| 5,000 | 12.60M | 4.6984 | 109.77 | 28.85% | 18.78% | 5.68 | 14.80 |
-| 5,500 | 14.72M | 4.5106 | 90.98 | 31.17% | 19.13% | 7.53 | 18.73 |
-| 6,000 | 16.85M | 4.4259 | 83.59 | 32.06% | 18.99% | 6.00 | 17.60 |
-| 6,500 | 18.98M | 4.3223 | 75.36 | 33.76% | 18.54% | 7.38 | 17.31 |
-| 7,000 | 21.10M | 4.2668 | 71.30 | 34.29% | 20.07% | 6.77 | 18.31 |
-| 7,500 | 23.23M | 4.2062 | 67.10 | 34.57% | 19.54% | 8.28 | 21.85 |
-| 8,000 | 25.35M | 4.1433 | 63.01 | 35.53% | 20.73% | 9.34 | 22.87 |
-| 8,500 | 27.47M | 4.0814 | 59.23 | 36.24% | 20.58% | 8.72 | 24.34 |
-| 9,000 | 29.59M | 3.9484 | 51.85 | 37.56% | 21.47% | 9.27 | 26.08 |
-| 9,500 | 31.73M | 3.8363 | 46.36 | 38.66% | 21.59% | 9.01 | 25.78 |
-| **10,000 (`best.pt`)** | **33.82M** | **3.7910** | **44.30** | **39.28%** | **22.34%** | **9.53** | **26.43** |
+| 11,000 | 38.07M | 3.8745 | 48.16 | 38.36% | 19.72% | 9.18 | 23.33 |
+| 12,000 | 42.35M | 3.8307 | 46.10 | 38.71% | 21.36% | 9.32 | 26.05 |
+| 13,000 | 46.61M | 3.7722 | 43.47 | 39.22% | 21.84% | 9.71 | 25.37 |
+| 14,000 | 50.84M | 3.7234 | 41.40 | 39.77% | 21.07% | **10.97** | 26.38 |
+| 15,000 | 55.09M | 3.6973 | 40.34 | 40.59% | 20.75% | 10.30 | 25.91 |
+| 16,000 | 59.36M | 3.6444 | 38.26 | 40.94% | 23.29% | 9.63 | 25.11 |
+| 17,000 | 63.62M | 3.5790 | 35.84 | 41.85% | 22.68% | 9.30 | 24.56 |
+| 18,000 | 67.86M | 3.4862 | 32.66 | 43.02% | 24.83% | 10.08 | 23.69 |
+| 19,000 | 72.11M | 3.4154 | 30.43 | 43.92% | 24.17% | 9.91 | **27.35** |
+| **20,000 (`best.pt`)** | **76.38M** | **3.3915** | **29.71** | **44.24%** | **25.05%** | 9.36 | 27.17 |
 
 ### Key Scientific Takeaways
-1. **8.09× lower perplexity, 8.9× higher BLEU-4, 2.58× higher ROUGE-L on one 16 GB GPU**: Scaling from Baseline (`3.81M` tok, `28L d=512`) to **V3 Mega** (`33.82M` tok, resumed `40L d=768` + `LoopLoRA` + `WSD` + 8-task corpus) slashes Val PPL **`358.31 -> 44.30`**, doubles Token Accuracy **`17.81% -> 39.28%`**, pushes BLEU-4 **`1.07 -> 9.53`** and ROUGE-L **`10.26 -> 26.43`** in **`13.01 GiB` peak VRAM** with **0 NaN losses** and only **4 benign FP16 skips** across 6,000 steps.
-2. **Data-capacity matching (Chinchilla effect)**: At `8.34M` tokens, `66.9M` physical params (**V2-A**) beat `114.1M` (**V2-B**) on CE/BLEU/ROUGE-L (`4.74` vs `4.85`), while **V2-B** held stronger deep-loop robustness (`+0.111` overthinking gap at `T=16` vs `+0.389` for V2-A). Once fed **`33.82M` tokens** in **V3 Mega**, the wider `d=768` model pulled dramatically ahead across every single metric!
-3. **8×–10× stronger loop-depth gain**: Breaking weight-tying rigidity with `StepLoRAAdapter` + undamped recurrence raised `T=1 -> best` loss gain from **`+0.0051` (Baseline)** to **`+0.0496` (V2-A)**, **`+0.0525` (V2-B)**, and **`+0.0419` (V3 Mega)** on the 8-task suite.
-4. **Standalone 8-Task Inference Highlights (`V3 Mega`, `step 10,000`, `T=(6,6)`, `705.9 ms/item`)**:
-   - **`EN→AR`**: *"The United Nations announced a new initiative to support education across the region."* → `"ويعتقد الأمم المتحدة إلى أن يُـعَد في المنطقة إلى دعم التعليم في المنطقة."` *(captures UN + support education across the region)*
-   - **`DE→EN`**: *"Guten Morgen, wie geht es dir heute?"* → `"Guten, how are you doing?"`
-   - **`FR→EN`**: *"Bonjour, comment allez-vous aujourd'hui ?"* → `"Hello, how are you going?"`
-   - **`NEWS SUM`**: *"Officials announced today that renewable energy generated more than half..."* → `"The renewable energy generated more than half of the country's electricity during the spring season .\nThe first-hour has been a new records while cutting carbon emissions by twelve percent ."`
-   - **`SAMSum`**: *"Anna: Hey Mark, are we still meeting for coffee at 4 pm? Mark: Yes, see you at the corner cafe!"* → `"Anna and Anna are meeting for coffee at 4 pm."`
-   - **`COMPLETE`**: *"The European Space Agency launched a new satellite to study the Earth's atmosphere and"* → `"the Earth 's atmosphere. The European Space Agency has been the first of the Earth ."`
-   - **`EN→UR`**: *"The weather is very pleasant today and the sky is clear."* → `"اور بے شک اس میں بڑی نشانیاں ہیں اور آسمان کی طرف روشن ہے"` *(still skewed by religious phrasing in OPUS-100 `en-ur`)*
-   - **`MLM`**: *"The quick `<mask>` fox jumps over the lazy `<mask>` in the park."* → `"The quick ét jumps over the lazy é in the park."`
+1. **12.06× lower perplexity (`358.31 → 29.71`), 2.48× higher Token Accuracy (`17.81% → 44.24%`), and 2.65× higher ROUGE-L (`10.26 → 27.17`) on one 16 GB GPU**: Continuing the resumed `40L d=768 + LoopLoRA` model from `10k → 20k` steps (`33.82M → 76.38M` tokens) dropped Val Loss another **`−0.40 nats`** (`3.7910 → 3.3915`, **`3.3567` / `28.7 PPL` at `T=4`**!) with **0 NaN losses** across all 20,000 cumulative steps and only **8 benign FP16 skips** total (`4` in V3 + `4` in V4, `13.04 GiB` peak VRAM).
+2. **Data-capacity matching (Chinchilla effect)**: At `8.34M` tokens, `66.9M` physical params (**V2-A**) beat `114.1M` (**V2-B**) on CE/BLEU/ROUGE-L (`4.74` vs `4.85`), while **V2-B** held stronger deep-loop robustness. Once fed **`33.82M → 76.38M` tokens** across V3 and V4, the wider `d=768` model scaled monotonically downward with **zero signs of saturation**!
+3. **13.1× stronger loop-depth gain**: Breaking weight-tying rigidity with `StepLoRAAdapter` + undamped recurrence raised `T=1 → best` loss gain from **`+0.0051` (Baseline)** to **`+0.0496` (V2-A)**, **`+0.0525` (V2-B)**, **`+0.0419` (V3 10k)**, and **`+0.0670` (V4 20k)**!
+4. **Standalone 8-Task Inference Highlights (`V4 Mega 20K`, `step 20,000`, `T=(6,6)`, `448.8 ms/item`)**:
+   - **`DE→EN`**: *"Guten Morgen, wie geht es dir heute?"* → **`"- Good morning, how are you today?"`** *(exact translation!)*
+   - **`FR→EN`**: *"Bonjour, comment allez-vous aujourd'hui ?"* → `"- Bonjour, how are you today?"`
+   - **`EN→AR`**: *"The United Nations announced a new initiative to support education across the region."* → `"وعلّم الأمم المتحدة عن مبادرة جديدة لت support education عبر المنطقة."` *(got UN + new initiative + across the region)*
+   - **`NEWS SUM`**: *"Officials announced today that renewable energy generated more than half..."* → `"New energy generated more than half of the country's electricity .\nThe electricity generated more likely to be seen in the spring season ."`
+   - **`SAMSum`**: *"Anna: Hey Mark, are we still meeting for coffee at 4 pm? Mark: Yes, see you at the corner cafe!"* → `"Mark, Mark and Mark are meeting at 4 pm."`
+   - **`COMPLETE`**: *"The European Space Agency launched a new satellite to study the Earth's atmosphere and"* → `"the Earth. The satellite 's atmosphere was launched in the United States ."`
+   - **`EN→UR`**: *"The weather is very pleasant today and the sky is clear."* → `"جس دن آسمان پھٹ جائے گا اور آسمان قائم ہو جائے"` *(still skewed by religious phrasing in OPUS-100 `en-ur`)*
+   - **`MLM`**: *"The quick `<mask>` fox jumps over the lazy `<mask>` in the park."* → `"The quick iv jumps over the lazy ence in the park."`
 
-### 3. Loop-Depth Sweep — V3 Mega (`55,651` Eval Tokens/Config, 8-Task Val Set)
+### 3. Loop-Depth Sweep — V4 Mega 20K (`55,651` Eval Tokens/Config, 8-Task Val Set)
 
 | `(Enc, Dec)` | Eff. Layers | Eff. Params | **Val Loss (`↓`)** | **Val PPL (`↓`)** | **Tok Acc (`↑`)** | Latency (`↓`) | Throughput (`↑`) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `(1, 1)` | 5+5L | 114.1M | 3.8049 | 44.92 | 38.75% | 639.4 ms | 7,253 tok/s |
-| `(2, 2)` | 8+8L | 163.7M | 3.7653 | 43.18 | 39.41% | 901.7 ms | 5,143 tok/s |
-| **`(4, 4)`** *(best sym)* | 14+14L | 262.8M | **3.7630** | **43.08** | 39.39% | 1,494.8 ms | 3,102 tok/s |
-| `(6, 6)` *(train max)* | 20+20L | 362.0M | 3.7683 | 43.30 | 39.43% | 2,102.5 ms | 2,206 tok/s |
-| `(8, 8)` | 26+26L | 461.1M | 3.7842 | 44.00 | 39.25% | 2,679.0 ms | 1,731 tok/s |
-| `(12, 12)` | 38+38L | 659.4M | 3.8854 | 48.68 | 37.97% | 3,861.1 ms | 1,201 tok/s |
-| **`(2, 6)`** *(asym)* | 8+20L | 277.0M | 3.7684 | 43.31 | **39.47%** | 1,596.8 ms | 2,904 tok/s |
-| **`(6, 2)`** *(asym)* | 20+8L | 248.7M | 3.7652 | 43.17 | 39.41% | 1,386.5 ms | 3,345 tok/s |
-| `(12, 6)` *(asym)* | 38+20L | 489.4M | 3.7932 | 44.40 | 39.12% | 2,812.0 ms | 1,649 tok/s |
-| `(6, 12)` *(asym)* | 20+38L | 531.9M | 3.8527 | 47.12 | 38.45% | 3,131.1 ms | 1,481 tok/s |
+| `(1, 1)` | 5+5L | 114.1M | 3.4236 | 30.68 | 43.42% | 185.6 ms | 24,993 tok/s |
+| `(2, 2)` | 8+8L | 163.7M | 3.3627 | 28.87 | 44.53% | 229.6 ms | 20,200 tok/s |
+| **`(4, 4)`** *(best sym)* | 14+14L | 262.8M | **3.3567** | **28.69** | **44.61%** | 377.2 ms | 12,296 tok/s |
+| `(6, 6)` *(train max)* | 20+20L | 362.0M | 3.3670 | 28.99 | 44.39% | 528.0 ms | 8,783 tok/s |
+| `(8, 8)` | 26+26L | 461.1M | 3.4127 | 30.35 | 43.89% | 679.0 ms | 6,830 tok/s |
+| `(12, 12)` | 38+38L | 659.4M | 3.7753 | 43.61 | 39.06% | 983.4 ms | 4,716 tok/s |
+| `(2, 6)` *(asym)* | 8+20L | 277.0M | 3.3668 | 28.98 | 44.38% | 413.5 ms | 11,215 tok/s |
+| **`(6, 2)`** *(asym)* | 20+8L | 248.7M | **3.3627** | **28.87** | 44.53% | 359.0 ms | 12,919 tok/s |
+| `(12, 6)` *(asym)* | 38+20L | 489.4M | 3.4264 | 30.77 | 43.49% | 727.6 ms | 6,374 tok/s |
+| `(6, 12)` *(asym)* | 20+38L | 531.9M | 3.6629 | 38.97 | 40.53% | 816.0 ms | 5,684 tok/s |
 
 ### 4. Prior 6-Task Loop-Depth Sweep (`26,557` Eval Tokens/Config, V2-A vs V2-B)
 
@@ -300,22 +299,23 @@ flowchart LR
 | [`configs/multitask_16gb.yaml`](configs/multitask_16gb.yaml) *(Baseline)* | 50.6M | 129.3M | 14 / 14 | 32 × (128+128) | 8.83 GiB | 7.17 GiB |
 | [`configs/exp_v2_looplora_d768.yaml`](configs/exp_v2_looplora_d768.yaml) *(V2-B)* | 114.1M | 461.1M | 26 / 26 | 32 × (128+128) | 9.19 GiB | 6.81 GiB |
 | [`configs/base_16gb_wmt14.yaml`](configs/base_16gb_wmt14.yaml) | 50.6M | 129.3M | 14 / 14 | 32 × (192+192) | 12.79 GiB | 3.21 GiB |
-| [`configs/prod_v3_d768_mega.yaml`](configs/prod_v3_d768_mega.yaml) *(V3 Mega)* | 114.1M | 362.0M | 20 / 20 | **48** × (128+128) | 13.01 GiB | 2.99 GiB |
+| [`configs/prod_v3_d768_mega.yaml`](configs/prod_v3_d768_mega.yaml) *(V3 10k)* | 114.1M | 362.0M | 20 / 20 | **48** × (128+128) | 13.01 GiB | 2.99 GiB |
+| [`configs/prod_v4_d768_20k.yaml`](configs/prod_v4_d768_20k.yaml) *(V4 20k ★)* | 114.1M | 362.0M | 20 / 20 | **48** × (128+128) | 13.04 GiB | 2.96 GiB |
 
 ---
 
 ## Diagnostic Plots (Auto-Generated Live as `.jpg`)
 
-### 4-Stage Experiment Progression (`Baseline → V2-A → V2-B → V3 Mega`)
+### 5-Stage Experiment Progression (`Baseline → V2-A → V2-B → V3 10k → V4 20k`)
 ![Experiment Progression Comparison](docs/assets/07_experiment_comparison.jpg)
 
-### Flagship Run — V3 Mega (`40L d=768 + LoopLoRA + WSD`, 8 Pure-NLP Tasks, `val_loss=3.7910`, `ppl=44.30`, `BLEU=9.53`, `ROUGE-L=26.43`)
+### Flagship Run — V4 Mega 20K (`40L d=768 + LoopLoRA + WSD`, 8 Pure-NLP Tasks, `76.38M` tok, `val_loss=3.3915`, `ppl=29.71`, `BLEU=9.36 / pk 10.97`, `ROUGE-L=27.17`)
 ![Loss, Perplexity & Learning Rate](docs/assets/01_loss_and_perplexity.jpg)
 ![Token Accuracy & Generation Quality](docs/assets/02_quality_and_generation.jpg)
 ![Recurrent Loop Dynamics & Novelty Telemetry](docs/assets/03_loop_dynamics_and_novelties.jpg)
 ![FP16 Numerical Health & System Performance](docs/assets/04_fp16_health_and_system.jpg)
-![V3 Mega Loop-Depth Scaling & Asymmetric Enc/Dec Sweep](docs/assets/05_loop_depth_sweep.jpg)
-![V3 Mega Inferred Input / Output Text Samples](docs/assets/06_inference_samples.jpg)
+![V4 Mega 20K Loop-Depth Scaling & Asymmetric Enc/Dec Sweep](docs/assets/05_loop_depth_sweep.jpg)
+![V4 Mega 20K Inferred Input / Output Text Samples](docs/assets/06_inference_samples.jpg)
 
 ### Prior Depth Extrapolation — V2-B (`52L d=768 + LoopLoRA + WSD`, `100` Eff. Layers @ `T=16`)
 ![V2-B Loop-Depth Scaling & Asymmetric Enc/Dec Sweep](docs/assets/08_v2b_d768_depth_sweep.jpg)
@@ -372,7 +372,8 @@ $PY = "C:\Users\Precision\anaconda3\envs\gpt2\python.exe"
 - `outputs/` — per-run logs (`train.log`, `inference.log`), `metrics.jsonl`, `depth_sweep.json`, `samples_*.jsonl`, `tokenizer.json`, TensorBoard (`tb/`), atomic `checkpoints/`, and live `plots/*.jpg`.
 
 ### Included Configs
-- [`configs/prod_v3_d768_mega.yaml`](configs/prod_v3_d768_mega.yaml) — **best overall (V3 Mega ★)**: resumed `d=768` (`114.1M` phys / `362.0M` eff @ optimum `T=6,6`), **8 pure-NLP tasks + auto-MLM**, `batch=48` (`13.01 GiB` VRAM)
+- [`configs/prod_v4_d768_20k.yaml`](configs/prod_v4_d768_20k.yaml) — **best overall (V4 Mega 20K ★)**: continued `d=768` (`step 10k → 20k`, `76.38M` tok, `val_loss=3.3915`, `ppl=29.71`, `tok_acc=44.24%`, `13.04 GiB` VRAM)
+- [`configs/prod_v3_d768_mega.yaml`](configs/prod_v3_d768_mega.yaml) — V3 10k stage: resumed `d=768` (`114.1M` phys / `362.0M` eff @ optimum `T=6,6`), **8 pure-NLP tasks + auto-MLM**, `batch=48` (`13.01 GiB` VRAM)
 - [`configs/prod_v3_opt_d768.yaml`](configs/prod_v3_opt_d768.yaml) — 6-task optimum-depth `d=768` (`T=6,6`, `batch=48`)
 - [`configs/prod_v3_opt_d512.yaml`](configs/prod_v3_opt_d512.yaml) — 6-task optimum-depth `d=512` (`T=4,4`, `batch=64`)
 - [`configs/exp_v2_looplora_core52.yaml`](configs/exp_v2_looplora_core52.yaml) — 6-task winner (V2-A): `52L d=512`, `LoopLoRA (r=16)`, `WSD`, `progressive_depth`, `length_bucket` (`7.69 GiB` VRAM)
