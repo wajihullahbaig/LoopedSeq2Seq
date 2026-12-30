@@ -405,6 +405,8 @@ class LoopedSeq2SeqModel(nn.Module):
             "embedding_params": int(emb),
             "encoder_core_params": int(enc_core),
             "decoder_core_params": int(dec_core),
+            "n_heads": int(self.config.n_heads),
+            "n_kv_heads": int(self.config.n_kv_heads or self.config.n_heads),
             "effective_params_at_eval_loops": int(effective),
             "effective_enc_layers": int(eff_enc_layers),
             "effective_dec_layers": int(eff_dec_layers),

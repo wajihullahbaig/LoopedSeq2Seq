@@ -66,6 +66,7 @@ class LoopedTransformerDecoder(nn.Module):
                 SandwichDecoderBlock(
                     d_model=config.d_model,
                     n_heads=config.n_heads,
+                    n_kv_heads=config.n_kv_heads,
                     d_ff=config.d_ff,
                     dropout=config.dropout,
                     use_qk_norm=config.use_qk_norm,
@@ -80,6 +81,7 @@ class LoopedTransformerDecoder(nn.Module):
                 SandwichDecoderBlock(
                     d_model=config.d_model,
                     n_heads=config.n_heads,
+                    n_kv_heads=config.n_kv_heads,
                     d_ff=config.d_ff,
                     dropout=config.dropout,
                     use_qk_norm=config.use_qk_norm,
@@ -94,6 +96,7 @@ class LoopedTransformerDecoder(nn.Module):
                 SandwichDecoderBlock(
                     d_model=config.d_model,
                     n_heads=config.n_heads,
+                    n_kv_heads=config.n_kv_heads,
                     d_ff=config.d_ff,
                     dropout=config.dropout,
                     use_qk_norm=config.use_qk_norm,

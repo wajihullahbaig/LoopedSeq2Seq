@@ -228,6 +228,7 @@ class Trainer:
                 f"{self.precision.effective_dtype} (requested {self.precision.requested_dtype})",
             ),
             ("Physical Params", f"{ps['physical_params']:,}"),
+            ("Attention (Q / KV)", f"GQA {ps['n_heads']}Q / {ps['n_kv_heads']}KV" if ps["n_kv_heads"] < ps["n_heads"] else f"MHA {ps['n_heads']}Q / {ps['n_kv_heads']}KV"),
             ("Effective Params (eval)", f"{ps['effective_params_at_eval_loops']:,}"),
             ("Effective Enc Layers", f"{ps['effective_enc_layers']} ({ps['encoder_eval_loops']} loops)"),
             ("Effective Dec Layers", f"{ps['effective_dec_layers']} ({ps['decoder_eval_loops']} loops)"),

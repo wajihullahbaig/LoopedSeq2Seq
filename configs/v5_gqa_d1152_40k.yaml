@@ -1,0 +1,244 @@
+# LoopedSeq2Seq V5 — Fresh From Zero (40,000 steps)
+# Architecture: Dual-Looped Seq2Seq + Grouped-Query Attention (GQA 18Q / 3KV, rasbt/LLMs-from-scratch ch04/04_gqa)
+# Footprint   : d_model=1152, d_ff=3072, 3 core + 1 prelude + 1 coda (20+20 = 40 eff. layers @ T=6)
+# Parameters  : 204.5M physical / 662.5M effective (@ T=6,6)
+# GPU Sizing  : batch=40 x (128+128) -> ~13.69 GiB allocated / ~14.57 GiB reserved on 16 GiB RTX 5000 FP16
+# Data        : Clean non-religious modern EN->UR (GlobalVoices + TED2020 + QED + OpenSubtitles + Tatoeba)
+#               + EN->AR (OPUS + News) + DE->EN + FR->EN + WikiText-103 + CNN/DailyMail + SAMSum
+#               + Pure-NLP Instruction Tuning (Dolly + Alpaca-cleaned + handcrafted prompts) + Auto-MLM
+# ZERO math, ZERO religious Urdu corpora, ZERO prior checkpoints.
+
+model:
+  vocab_size: 32128
+  pad_token_id: 0
+  bos_token_id: 1
+  eos_token_id: 2
+  d_model: 1152
+  n_heads: 18
+  n_kv_heads: 3
+  d_ff: 3072
+  dropout: 0.05
+  max_seq_len: 512
+  rope_theta: 10000.0
+  use_qk_norm: true
+  tie_embeddings: true
+  logit_soft_cap: 30.0
+  rms_norm_eps: 1.0e-6
+  infiloop_init_beta: 0.65
+  use_cross_memory_router: true
+  trajectory_contraction_weight: 0.001
+  trajectory_contraction_alpha: 0.95
+  use_loop_lora: true
+  loop_lora_rank: 16
+  loop_lora_max_steps: 16
+  encoder_loop:
+    num_core_layers: 3
+    num_prelude_layers: 1
+    num_coda_layers: 1
+    train_loops_min: 2
+    train_loops_max: 6
+    eval_loops: 6
+    bptt_steps: 3
+    residual_mode: infiloop
+    use_input_injection: true
+    use_depth_modulator: true
+    update_clip_norm: 6.0
+    use_exit_gate: false
+    exit_kl_weight: 0.0
+    exit_threshold: 0.5
+    gradient_checkpointing: true
+  decoder_loop:
+    num_core_layers: 3
+    num_prelude_layers: 1
+    num_coda_layers: 1
+    train_loops_min: 2
+    train_loops_max: 6
+    eval_loops: 6
+    bptt_steps: 3
+    residual_mode: infiloop
+    use_input_injection: true
+    use_depth_modulator: true
+    update_clip_norm: 6.0
+    use_exit_gate: true
+    exit_kl_weight: 0.01
+    exit_threshold: 0.5
+    gradient_checkpointing: true
+
+precision:
+  dtype: fp16
+  init_scale: 16384.0
+  growth_factor: 2.0
+  backoff_factor: 0.5
+  growth_interval: 2000
+  min_scale: 1.0
+  max_grad_norm: 1.0
+  max_consecutive_skips: 10
+  lr_backoff_on_circuit_break: 0.5
+  debug_nan_hooks: false
+
+data:
+  dataset_type: multi_seq2seq
+  dataset_name: nlp-clean-gqa-9x-instruct
+  dataset_config: null
+  streaming: false
+  cache_dir: datasets/.hf_cache
+  local_dir: null
+  virtual_epoch_size: 2000000
+  tokenizer_name: datasets/nlp_bpe_32k.json
+  max_src_len: 128
+  max_tgt_len: 128
+  pad_to_multiple_of: 8
+  num_workers: 0
+  sources:
+    - name: modern_en_ur
+      dataset_name: opus/modern-en-ur-curated
+      dataset_config: null
+      local_dir: datasets/modern_en_ur
+      train_split: train
+      val_split: validation
+      src_field: en
+      tgt_field: ur
+      nested_translation_key: null
+      task_mode: pair
+      task_prefix: "translate English to Urdu: "
+      weight: 0.14
+    - name: opus_en_ar
+      dataset_name: Helsinki-NLP/opus-100
+      dataset_config: ar-en
+      local_dir: datasets/opus100_ar_en
+      train_split: train
+      val_split: validation
+      src_field: en
+      tgt_field: ar
+      nested_translation_key: translation
+      task_mode: pair
+      task_prefix: "translate English to Arabic: "
+      weight: 0.11
+    - name: news_en_ar
+      dataset_name: Helsinki-NLP/news_commentary
+      dataset_config: ar-en
+      local_dir: datasets/news_commentary_ar_en
+      train_split: train
+      val_split: validation
+      src_field: en
+      tgt_field: ar
+      nested_translation_key: translation
+      task_mode: pair
+      task_prefix: "translate English to Arabic: "
+      weight: 0.08
+    - name: opus_de_en
+      dataset_name: Helsinki-NLP/opus-100
+      dataset_config: de-en
+      local_dir: datasets/opus100_de_en
+      train_split: train
+      val_split: validation
+      src_field: de
+      tgt_field: en
+      nested_translation_key: translation
+      task_mode: pair
+      task_prefix: "translate German to English: "
+      weight: 0.11
+    - name: opus_fr_en
+      dataset_name: Helsinki-NLP/opus-100
+      dataset_config: en-fr
+      local_dir: datasets/opus100_en_fr
+      train_split: train
+      val_split: validation
+      src_field: fr
+      tgt_field: en
+      nested_translation_key: translation
+      task_mode: pair
+      task_prefix: "translate French to English: "
+      weight: 0.11
+    - name: wikitext_completion
+      dataset_name: Salesforce/wikitext
+      dataset_config: wikitext-103-raw-v1
+      local_dir: datasets/wikitext103
+      train_split: train
+      val_split: validation
+      src_field: text
+      tgt_field: text
+      nested_translation_key: null
+      task_mode: text_completion
+      task_prefix: "complete text: "
+      weight: 0.11
+    - name: cnn_dailymail
+      dataset_name: abisee/cnn_dailymail
+      dataset_config: "3.0.0"
+      local_dir: datasets/cnn_dailymail
+      train_split: train
+      val_split: validation
+      src_field: article
+      tgt_field: highlights
+      nested_translation_key: null
+      task_mode: pair
+      task_prefix: "summarize news: "
+      weight: 0.09
+    - name: samsum
+      dataset_name: knkarthick/samsum
+      dataset_config: null
+      local_dir: datasets/samsum
+      train_split: train
+      val_split: validation
+      src_field: dialogue
+      tgt_field: summary
+      nested_translation_key: null
+      task_mode: pair
+      task_prefix: "summarize dialogue: "
+      weight: 0.06
+    - name: instruct_nlp
+      dataset_name: local/dolly-alpaca-curated-nlp
+      dataset_config: null
+      local_dir: datasets/instruct_nlp
+      train_split: train
+      val_split: validation
+      src_field: src
+      tgt_field: tgt
+      nested_translation_key: null
+      task_mode: pair
+      task_prefix: "instruct: "
+      weight: 0.11
+
+mlm:
+  enabled: true
+  mask_prob: 0.15
+  replace_mask_prob: 0.80
+  replace_random_prob: 0.10
+  encoder_loss_weight: 0.15
+  task_weight: 0.08
+  task_prefix: "fill masks: "
+
+optim:
+  lr: 3.5e-4
+  min_lr_ratio: 0.05
+  weight_decay: 0.01
+  betas: [0.9, 0.95]
+  eps: 1.0e-6
+  warmup_steps: 1000
+  total_steps: 40000
+  label_smoothing: 0.02
+  schedule_type: wsd
+  wsd_decay_ratio: 0.20
+
+train:
+  output_dir: outputs/v5_gqa_d1152_40k
+  seed: 42
+  batch_size: 40
+  grad_accum_steps: 1
+  eval_every: 1000
+  eval_batches: 20
+  eval_extra_loops: [2, 4, 6]
+  log_every: 100
+  save_every: 2000
+  keep_last_checkpoints: 3
+  enable_tensorboard: true
+  enable_wandb: false
+  auto_plot_jpg: true
+  plot_every: 500
+  max_gen_tokens: 48
+  num_gen_samples: 30
+  sample_log_every: 1000
+  num_logged_train_samples: 4
+  num_logged_eval_samples: 6
+  length_bucket: true
+  progressive_depth: true

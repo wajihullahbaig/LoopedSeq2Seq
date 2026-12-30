@@ -99,13 +99,28 @@ class SwiGLUFFN(nn.Module):
         return self.dropout(self.w_down(F.silu(self.w_gate(x)) * self.w_up(x)))
 
 
+def _expand_kv_groups(k: Tensor, v: Tensor, group_size: int) -> tuple[Tensor, Tensor]:
+    """Expand GQA key/value heads ``(B, H_kv, L, D_h)`` to ``(B, H_q, L, D_h)``."""
+    if group_size == 1:
+        return k, v
+    return k.repeat_interleave(group_size, dim=1), v.repeat_interleave(group_size, dim=1)
+
+
 class MultiHeadSelfAttention(nn.Module):
-    """Multi-head self-attention with optional QK-Norm, RoPE, and safe boolean SDPA."""
+    """Self-attention with Grouped-Query Attention (GQA), QK-Norm, RoPE, and safe boolean SDPA.
+
+    Follows Raschka's LLMs-from-scratch ch04/04_gqa design:
+    - ``n_kv_heads == n_heads`` (or ``None``) -> standard Multi-Head Attention (MHA)
+    - ``1 < n_kv_heads < n_heads``            -> Grouped-Query Attention (GQA)
+    - ``n_kv_heads == 1``                     -> Multi-Query Attention (MQA)
+    KV caches retain only ``n_kv_heads`` unexpanded heads for ``group_size``x memory savings.
+    """
 
     def __init__(
         self,
         d_model: int,
         n_heads: int,
+        n_kv_heads: Optional[int] = None,
         dropout: float = 0.0,
         use_qk_norm: bool = True,
         is_causal: bool = False,
@@ -115,10 +130,17 @@ class MultiHeadSelfAttention(nn.Module):
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
+        self.n_kv_heads = n_heads if n_kv_heads is None else int(n_kv_heads)
+        if self.n_heads % self.n_kv_heads != 0:
+            raise ValueError(
+                f"n_heads ({self.n_heads}) must be divisible by n_kv_heads ({self.n_kv_heads})"
+            )
+        self.group_size = self.n_heads // self.n_kv_heads
         self.head_dim = d_model // n_heads
+        self.kv_dim = self.n_kv_heads * self.head_dim
         self.dropout = float(dropout)
         self.is_causal = bool(is_causal)
-        self.qkv_proj = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.qkv_proj = nn.Linear(d_model, d_model + 2 * self.kv_dim, bias=False)
         self.o_proj = nn.Linear(d_model, d_model, bias=False)
         self.q_norm = RMSNorm(self.head_dim, eps=eps) if use_qk_norm else nn.Identity()
         self.k_norm = RMSNorm(self.head_dim, eps=eps) if use_qk_norm else nn.Identity()
@@ -133,11 +155,11 @@ class MultiHeadSelfAttention(nn.Module):
         kv_cache: Optional[KVCache] = None,
     ) -> tuple[Tensor, KVCache]:
         batch_size, seq_len, _ = x.shape
-        qkv = self.qkv_proj(x).view(batch_size, seq_len, 3, self.n_heads, self.head_dim)
-        q, k, v = qkv.unbind(dim=2)
-        q = q.transpose(1, 2)  # (B, H, L, D_h)
-        k = k.transpose(1, 2)
-        v = v.transpose(1, 2)
+        qkv = self.qkv_proj(x)
+        q, k, v = torch.split(qkv, [self.d_model, self.kv_dim, self.kv_dim], dim=-1)
+        q = q.view(batch_size, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        k = k.view(batch_size, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        v = v.view(batch_size, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
 
         q = self.q_norm(q)
         k = self.k_norm(k)
@@ -149,6 +171,7 @@ class MultiHeadSelfAttention(nn.Module):
             k = torch.cat((kv_cache[0], k), dim=-2)
             v = torch.cat((kv_cache[1], v), dim=-2)
 
+        k_attn, v_attn = _expand_kv_groups(k, v, self.group_size)
         use_fast_causal = self.is_causal and mask is None and past_len == 0
         attn_mask = (
             None
@@ -156,7 +179,7 @@ class MultiHeadSelfAttention(nn.Module):
             else build_safe_self_attn_mask(
                 key_mask=mask,
                 seq_len_q=seq_len,
-                seq_len_k=k.size(-2),
+                seq_len_k=k_attn.size(-2),
                 is_causal=self.is_causal,
                 device=x.device,
             )
@@ -164,8 +187,8 @@ class MultiHeadSelfAttention(nn.Module):
         drop_p = self.dropout if self.training else 0.0
         out = F.scaled_dot_product_attention(
             q,
-            k,
-            v,
+            k_attn,
+            v_attn,
             attn_mask=attn_mask,
             dropout_p=drop_p,
             is_causal=use_fast_causal,
@@ -175,12 +198,13 @@ class MultiHeadSelfAttention(nn.Module):
 
 
 class MultiHeadCrossAttention(nn.Module):
-    """Multi-head cross-attention supporting precomputed encoder K/V caches across loops."""
+    """Cross-attention with Grouped-Query Attention (GQA) & cached encoder K/V across loops."""
 
     def __init__(
         self,
         d_model: int,
         n_heads: int,
+        n_kv_heads: Optional[int] = None,
         dropout: float = 0.0,
         use_qk_norm: bool = True,
         eps: float = 1e-6,
@@ -189,10 +213,17 @@ class MultiHeadCrossAttention(nn.Module):
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
+        self.n_kv_heads = n_heads if n_kv_heads is None else int(n_kv_heads)
+        if self.n_heads % self.n_kv_heads != 0:
+            raise ValueError(
+                f"n_heads ({self.n_heads}) must be divisible by n_kv_heads ({self.n_kv_heads})"
+            )
+        self.group_size = self.n_heads // self.n_kv_heads
         self.head_dim = d_model // n_heads
+        self.kv_dim = self.n_kv_heads * self.head_dim
         self.dropout = float(dropout)
         self.q_proj = nn.Linear(d_model, d_model, bias=False)
-        self.kv_proj = nn.Linear(d_model, 2 * d_model, bias=False)
+        self.kv_proj = nn.Linear(d_model, 2 * self.kv_dim, bias=False)
         self.o_proj = nn.Linear(d_model, d_model, bias=False)
         self.q_norm = RMSNorm(self.head_dim, eps=eps) if use_qk_norm else nn.Identity()
         self.k_norm = RMSNorm(self.head_dim, eps=eps) if use_qk_norm else nn.Identity()
@@ -201,9 +232,9 @@ class MultiHeadCrossAttention(nn.Module):
         _init_linear(self.o_proj, std=0.02 * residual_scale)
 
     def project_memory(self, memory: Tensor) -> KVCache:
-        """Project encoder memory to normalized ``(K, V)`` once for reuse across loops."""
+        """Project encoder memory to normalized unexpanded ``(K, V)`` for reuse across loops."""
         batch_size, src_len, _ = memory.shape
-        kv = self.kv_proj(memory).view(batch_size, src_len, 2, self.n_heads, self.head_dim)
+        kv = self.kv_proj(memory).view(batch_size, src_len, 2, self.n_kv_heads, self.head_dim)
         k, v = kv.unbind(dim=2)
         k = self.k_norm(k.transpose(1, 2))
         v = v.transpose(1, 2)
@@ -227,12 +258,13 @@ class MultiHeadCrossAttention(nn.Module):
         else:
             k, v = enc_kv
 
+        k_attn, v_attn = _expand_kv_groups(k, v, self.group_size)
         attn_mask = build_safe_cross_attn_mask(src_mask=src_mask, seq_len_q=tgt_len, device=x.device)
         drop_p = self.dropout if self.training else 0.0
         out = F.scaled_dot_product_attention(
             q,
-            k,
-            v,
+            k_attn,
+            v_attn,
             attn_mask=attn_mask,
             dropout_p=drop_p,
             is_causal=False,
@@ -249,6 +281,7 @@ class SandwichEncoderBlock(nn.Module):
         d_model: int,
         n_heads: int,
         d_ff: int,
+        n_kv_heads: Optional[int] = None,
         dropout: float = 0.0,
         use_qk_norm: bool = True,
         eps: float = 1e-6,
@@ -260,6 +293,7 @@ class SandwichEncoderBlock(nn.Module):
         self.self_attn = MultiHeadSelfAttention(
             d_model=d_model,
             n_heads=n_heads,
+            n_kv_heads=n_kv_heads,
             dropout=dropout,
             use_qk_norm=use_qk_norm,
             is_causal=False,
@@ -289,6 +323,7 @@ class SandwichDecoderBlock(nn.Module):
         d_model: int,
         n_heads: int,
         d_ff: int,
+        n_kv_heads: Optional[int] = None,
         dropout: float = 0.0,
         use_qk_norm: bool = True,
         eps: float = 1e-6,
@@ -300,6 +335,7 @@ class SandwichDecoderBlock(nn.Module):
         self.self_attn = MultiHeadSelfAttention(
             d_model=d_model,
             n_heads=n_heads,
+            n_kv_heads=n_kv_heads,
             dropout=dropout,
             use_qk_norm=use_qk_norm,
             is_causal=True,
@@ -312,6 +348,7 @@ class SandwichDecoderBlock(nn.Module):
         self.cross_attn = MultiHeadCrossAttention(
             d_model=d_model,
             n_heads=n_heads,
+            n_kv_heads=n_kv_heads,
             dropout=dropout,
             use_qk_norm=use_qk_norm,
             eps=eps,

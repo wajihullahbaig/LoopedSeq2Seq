@@ -766,9 +766,12 @@ _TASK_BADGES: tuple[tuple[str, str, str], ...] = (
     ("translate Arabic to English:", "AR→EN", "#0891B2"),
     ("translate German to English:", "DE→EN", "#2563EB"),
     ("translate French to English:", "FR→EN", "#0284C7"),
+    ("translate English to Spanish:", "EN→ES", "#0EA5E9"),
     ("complete text:", "COMPLETE", "#7C3AED"),
     ("summarize dialogue:", "SUMMARIZE", "#D97706"),
     ("summarize news:", "NEWS SUM", "#EA580C"),
+    ("instruct:", "INSTRUCT", "#4F46E5"),
+    ("answer question:", "QA", "#9333EA"),
     ("fill masks:", "MLM", "#DC2626"),
 )
 

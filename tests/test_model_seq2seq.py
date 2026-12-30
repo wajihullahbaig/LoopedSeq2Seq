@@ -224,3 +224,42 @@ def test_extrapolation_and_generate_eos_stopping() -> None:
     gen_eos = model.generate(src_ids=src, max_new_tokens=10, enc_loops=2, dec_loops=2)
     assert gen_eos.size(1) == 2
     assert torch.all(gen_eos[:, 1] == cfg.eos_token_id)
+
+
+@pytest.mark.parametrize("n_kv_heads", [1, 2])
+def test_grouped_query_attention_shapes_cache_and_savings(n_kv_heads: int) -> None:
+    cfg_mha = _tiny_config()
+    cfg_gqa = _tiny_config()
+    cfg_gqa.n_kv_heads = n_kv_heads
+
+    m_mha = LoopedSeq2SeqModel(cfg_mha)
+    m_gqa = LoopedSeq2SeqModel(cfg_gqa)
+
+    ps_mha = m_mha.parameter_summary()
+    ps_gqa = m_gqa.parameter_summary()
+    assert ps_gqa["n_kv_heads"] == n_kv_heads
+    assert ps_gqa["physical_params"] < ps_mha["physical_params"]
+
+    src = torch.randint(4, 60, (2, 8))
+    tgt = torch.randint(4, 60, (2, 6))
+    out = m_gqa(src_ids=src, tgt_ids=tgt, labels=tgt, enc_loops=3, dec_loops=3)
+    assert out.logits.shape == (2, 6, 64)
+    assert out.loss is not None and torch.isfinite(out.loss)
+    out.loss.backward()
+    for name, p in m_gqa.named_parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all(), f"Non-finite grad in {name}"
+
+    # Verify KV cache stores only n_kv_heads unexpanded heads (group_size memory savings).
+    mem = torch.randn(2, 8, cfg_gqa.d_model)
+    k_mem, v_mem = m_gqa.decoder.core[0].project_memory(mem)
+    assert k_mem.shape == (2, n_kv_heads, 8, cfg_gqa.d_model // cfg_gqa.n_heads)
+    assert v_mem.shape == (2, n_kv_heads, 8, cfg_gqa.d_model // cfg_gqa.n_heads)
+
+    gen = m_gqa.generate(src_ids=src, max_new_tokens=6, enc_loops=2, dec_loops=2)
+    assert gen.shape[0] == 2 and gen.shape[1] >= 2
+
+    bad_cfg = _tiny_config()
+    bad_cfg.n_kv_heads = 3
+    with pytest.raises(ValueError, match="divisible"):
+        bad_cfg.validate()

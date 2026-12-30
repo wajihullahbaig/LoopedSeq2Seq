@@ -72,6 +72,7 @@ class ModelConfig:
     eos_token_id: int = 2
     d_model: int = 512
     n_heads: int = 8
+    n_kv_heads: Optional[int] = None
     d_ff: int = 1536
     dropout: float = 0.05
     max_seq_len: int = 512
@@ -99,6 +100,16 @@ class ModelConfig:
             raise ValueError(
                 f"model.d_model ({self.d_model}) must be divisible by model.n_heads ({self.n_heads})"
             )
+        if self.n_kv_heads is not None:
+            if self.n_kv_heads < 1 or self.n_kv_heads > self.n_heads:
+                raise ValueError(
+                    f"model.n_kv_heads ({self.n_kv_heads}) must be in [1, n_heads={self.n_heads}]"
+                )
+            if self.n_heads % self.n_kv_heads != 0:
+                raise ValueError(
+                    f"model.n_heads ({self.n_heads}) must be divisible by "
+                    f"model.n_kv_heads ({self.n_kv_heads}) for GQA"
+                )
         head_dim = self.d_model // self.n_heads
         if head_dim % 2 != 0:
             raise ValueError(f"head_dim ({head_dim}) must be even for RoPE")
