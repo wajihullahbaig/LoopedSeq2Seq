@@ -183,6 +183,8 @@ class Trainer:
             min_lr_ratio=config.optim.min_lr_ratio,
             schedule_type=config.optim.schedule_type,
             wsd_decay_ratio=config.optim.wsd_decay_ratio,
+            sin_cycles=config.optim.sin_cycles,
+            sin_amplitude=config.optim.sin_amplitude,
         )
 
         config.to_yaml(self.output_dir / "config.yaml")

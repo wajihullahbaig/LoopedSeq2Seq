@@ -151,6 +151,21 @@ def test_loop_lora_and_wsd_scheduler() -> None:
     assert sched.compute_lr(90) < 1e-3
     assert sched.compute_lr(100) == pytest.approx(1e-4, rel=1e-5)
 
+    # Damped sinusoidal LR scheduler (used by 200k profile).
+    sin_sched = WarmupCosineScheduler(
+        opt, base_lr=1e-3, warmup_steps=10, total_steps=110, min_lr_ratio=0.05,
+        schedule_type="sinusoidal", sin_cycles=5.0, sin_amplitude=0.25,
+    )
+    assert sin_sched.compute_lr(10) == pytest.approx(1e-3, rel=1e-5)
+    # First cycle peak (~quarter of first cycle: step 10 + 5 = 15) exceeds base_lr * env.
+    assert sin_sched.compute_lr(15) > 1.1e-3
+    # First cycle trough (~three-quarters: step 10 + 15 = 25) dips below peak.
+    assert sin_sched.compute_lr(25) < sin_sched.compute_lr(15)
+    # Always respects min_lr floor and lands smoothly at min_lr at total_steps.
+    vals = [sin_sched.compute_lr(s) for s in range(111)]
+    assert all(v >= 0.0 for v in vals)
+    assert sin_sched.compute_lr(110) == pytest.approx(5e-5, rel=1e-5)
+
 
 def test_gradient_checkpointing_parity() -> None:
     torch.manual_seed(7)

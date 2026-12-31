@@ -16,7 +16,7 @@ def sample_loop_count(min_loops: int, max_loops: int, rng: random.Random) -> int
 
 
 class WarmupCosineScheduler:
-    """Linear warmup followed by cosine decay or WSD (Warmup-Stable-Decay) with LR backoff."""
+    """Linear warmup followed by cosine decay, WSD, or damped sinusoidal cycles with LR backoff."""
 
     def __init__(
         self,
@@ -27,6 +27,8 @@ class WarmupCosineScheduler:
         min_lr_ratio: float = 0.05,
         schedule_type: str = "cosine",
         wsd_decay_ratio: float = 0.25,
+        sin_cycles: float = 5.0,
+        sin_amplitude: float = 0.25,
     ) -> None:
         self.optimizer = optimizer
         self.base_lr = float(base_lr)
@@ -35,6 +37,8 @@ class WarmupCosineScheduler:
         self.min_lr_ratio = float(min_lr_ratio)
         self.schedule_type = str(schedule_type)
         self.wsd_decay_ratio = float(wsd_decay_ratio)
+        self.sin_cycles = float(sin_cycles)
+        self.sin_amplitude = float(sin_amplitude)
         self.lr_multiplier: float = 1.0
         self.current_step: int = 0
         self._apply_lr(self.compute_lr(0))
@@ -54,6 +58,19 @@ class WarmupCosineScheduler:
                 progress = float(s - decay_start) / float(max(1, self.total_steps - decay_start))
                 cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
                 ratio = self.min_lr_ratio + (1.0 - self.min_lr_ratio) * cosine
+        elif self.schedule_type == "sinusoidal":
+            progress = float(s - self.warmup_steps) / float(
+                max(1, self.total_steps - self.warmup_steps)
+            )
+            cosine_env = self.min_lr_ratio + (1.0 - self.min_lr_ratio) * 0.5 * (
+                1.0 + math.cos(math.pi * progress)
+            )
+            # Damping smoothly shrinks oscillations to 0 near the end so final convergence settles cleanly.
+            damping = 1.0 - progress
+            wave = 1.0 + self.sin_amplitude * damping * math.sin(
+                2.0 * math.pi * self.sin_cycles * progress
+            )
+            ratio = max(self.min_lr_ratio, cosine_env * wave)
         else:
             progress = float(s - self.warmup_steps) / float(
                 max(1, self.total_steps - self.warmup_steps)

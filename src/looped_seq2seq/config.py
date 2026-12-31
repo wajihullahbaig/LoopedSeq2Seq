@@ -259,8 +259,10 @@ class OptimConfig:
     warmup_steps: int = 1000
     total_steps: int = 50000
     label_smoothing: float = 0.05
-    schedule_type: Literal["cosine", "wsd"] = "cosine"
+    schedule_type: Literal["cosine", "wsd", "sinusoidal"] = "cosine"
     wsd_decay_ratio: float = 0.25
+    sin_cycles: float = 5.0
+    sin_amplitude: float = 0.25
 
     def validate(self) -> None:
         if self.lr <= 0.0:
@@ -275,10 +277,14 @@ class OptimConfig:
             raise ValueError("optim.total_steps must be >= 1")
         if not (0.0 <= self.label_smoothing < 1.0):
             raise ValueError("optim.label_smoothing must be in [0, 1)")
-        if self.schedule_type not in ("cosine", "wsd"):
+        if self.schedule_type not in ("cosine", "wsd", "sinusoidal"):
             raise ValueError(f"optim.schedule_type invalid: {self.schedule_type}")
         if not (0.0 < self.wsd_decay_ratio < 1.0):
             raise ValueError(f"optim.wsd_decay_ratio must be in (0, 1), got {self.wsd_decay_ratio}")
+        if self.sin_cycles <= 0.0:
+            raise ValueError(f"optim.sin_cycles must be > 0, got {self.sin_cycles}")
+        if not (0.0 <= self.sin_amplitude <= 0.9):
+            raise ValueError(f"optim.sin_amplitude must be in [0, 0.9], got {self.sin_amplitude}")
 
 
 @dataclass
